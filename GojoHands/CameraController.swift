@@ -2,7 +2,6 @@
 import Combine
 import Vision
 import UIKit
-import Combine
 import os
 
 /// One finger chain in image-normalized coordinates (top-left origin).
@@ -169,6 +168,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         case .authorized:
             if !started {
                 started = true
+                bindSettings()
                 configureAndRun()
             }
         case .notDetermined:
