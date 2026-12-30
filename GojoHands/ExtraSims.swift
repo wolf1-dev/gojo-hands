@@ -4,6 +4,54 @@ import simd
 
 // MARK: - Shared helpers for the alternate effect modes
 
+/// A resolved in-world impact point. `depth` is 1 when the finger points straight into the
+/// scene (into a wall in front of the phone), 0 when it points sideways along the screen.
+struct ShotPlan {
+    var start: CGPoint
+    var target: CGPoint
+    var duration: Float
+    var depth: CGFloat
+}
+
+private func boundaryDistance(from o: CGPoint, dir d: CGVector, asp: CGFloat) -> CGFloat {
+    var best = CGFloat.greatestFiniteMagnitude
+    if d.dx > 0.0001 { best = min(best, (asp + 0.02 - o.x) / d.dx) }
+    if d.dx < -0.0001 { best = min(best, (-0.02 - o.x) / d.dx) }
+    if d.dy > 0.0001 { best = min(best, (1.02 - o.y) / d.dy) }
+    if d.dy < -0.0001 { best = min(best, (-0.02 - o.y) / d.dy) }
+    return max(0.02, min(best, 2.2))
+}
+
+/// Turns a finger/palm direction into a real impact point. Pointing into the screen (away -> 1)
+/// bends the ray toward the vanishing point in the middle of the frame and shortens the flight
+/// (it hits the wall just behind the fingertip); pointing sideways (away -> 0) flies to the edge
+/// in exactly the direction the finger points.
+func planShot(from start: CGPoint, dir rawDir: CGVector, away: CGFloat, asp: CGFloat, speed: CGFloat) -> ShotPlan {
+    var dir = rawDir
+    let l = hypot(dir.dx, dir.dy)
+    if l < 0.001 { dir = CGVector(dx: 0, dy: -1) } else { dir = CGVector(dx: dir.dx / l, dy: dir.dy / l) }
+    let a = max(0, min(1, away))
+    let smooth = a * a * (3 - 2 * a)
+    // Vanishing point: ray going into the wall converges to the optical axis (frame center).
+    let vp = CGPoint(x: asp * 0.5, y: 0.5)
+    let vx = vp.x - start.x, vy = vp.y - start.y
+    let vl = max(0.001, hypot(vx, vy))
+    let bend = smooth * 0.72
+    dir = CGVector(dx: dir.dx * (1 - bend) + vx / vl * bend,
+                   dy: dir.dy * (1 - bend) + vy / vl * bend)
+    let nl = max(0.001, hypot(dir.dx, dir.dy))
+    dir = CGVector(dx: dir.dx / nl, dy: dir.dy / nl)
+
+    let farD = boundaryDistance(from: start, dir: dir, asp: asp)
+    let nearD: CGFloat = 0.05 + 0.03 * (1 - a)
+    let dist = nearD + (farD - nearD) * (1 - smooth)
+    let target = CGPoint(x: start.x + dir.dx * dist, y: start.y + dir.dy * dist)
+    let dur = Float(dist / max(speed, 0.45))
+    // Into-scene shots also complete faster (perspective: object gets away quickly).
+    let depthBoost = 1 - 0.35 * smooth
+    return ShotPlan(start: start, target: target, duration: max(0.10, dur * depthBoost), depth: a)
+}
+
 private func mapImagePoint(_ p: CGPoint, imageAspect: CGFloat, screenAspect: CGFloat, mirrored: Bool) -> CGPoint {
     let asp = max(screenAspect, 0.2)
     let imgAsp = max(imageAspect, 0.2)
@@ -32,6 +80,10 @@ private struct HandSlotMap {
     var tips: [CGPoint]
     var straights: [CGFloat]
     var valid: [Bool]
+    var chainDirs: [CGVector] = []
+    var depths: [CGFloat] = []
+    var foreshorten: CGFloat = 0
+    var middleForeshorten: CGFloat = 0
 
     var fingerIndices: [Int] { Array(tips.indices) }
 }
@@ -43,6 +95,8 @@ private struct HandSlotTracker {
     var seenAgo: Float = 10
     var size: CGFloat = 0.18
     var openness: Float = 0
+    /// Max observed apparent finger length / palm size (adaptive reference for foreshortening).
+    var maxRatio: [CGFloat] = [0, 0, 0, 0, 0]
 }
 
 /// Maps up to two HandPose detections to stable slots and screen space for the alternate modes.
@@ -91,7 +145,12 @@ private final class HandMapper {
             var tips: [CGPoint] = []
             var straights: [CGFloat] = []
             var valid: [Bool] = []
-            for f in all {
+            var chainDirs: [CGVector] = []
+            var foreSum: CGFloat = 0
+            var foreCount: CGFloat = 0
+            var middleFore: CGFloat = 0
+            var depths: [CGFloat] = []
+            for (fi, f) in all.enumerated() {
                 if f.valid {
                     let t = mapImagePoint(f.tip, imageAspect: imageAspect, screenAspect: screenAspect, mirrored: mirrored)
                     let p = mapImagePoint(f.pip, imageAspect: imageAspect, screenAspect: screenAspect, mirrored: mirrored)
@@ -101,12 +160,35 @@ private final class HandMapper {
                     tips.append(t)
                     straights.append(straight)
                     valid.append(true)
+                    let dx = t.x - m.x, dy = t.y - m.y
+                    let len = hypot(dx, dy)
+                    let dir = len > 0.004 ? CGVector(dx: dx / len, dy: dy / len) : CGVector(dx: 0, dy: -1)
+                    chainDirs.append(dir)
+
+                    // Depth (pointing into the scene). Neural detector gives real 3D depth;
+                    // Vision fallback uses adaptive foreshortening relative to the hand's own
+                    // maximum apparent finger length (short projected finger = pointing away).
+                    let ratio = len / max(0.06, h.size)
+                    var ref = slots[best].maxRatio[fi]
+                    if ref < 0.05 { ref = max(0.80, ratio) }
+                    ref = max(ratio, ref - CGFloat(dt) * 0.06)
+                    slots[best].maxRatio[fi] = ref
+                    let ratioFore = max(0, min(1, (1 - ratio / max(ref, 0.05)) / 0.55))
+                    let straightK = max(0, min(1, (straight - 0.72) / 0.24))
+                    let neuralDepth = f.depth > 0.02 ? f.depth * straightK : ratioFore * straightK
+                    let depth = max(0, min(1, neuralDepth))
+                    depths.append(depth)
+                    foreSum += depth; foreCount += 1
+                    if fi == 2 { middleFore = depth }
                 } else {
                     tips.append(palm)
                     straights.append(0)
                     valid.append(false)
+                    chainDirs.append(CGVector(dx: 0, dy: -1))
+                    depths.append(0)
                 }
             }
+            let foreshorten = foreCount > 0 ? foreSum / foreCount : 0
             // Palm aim: from wrist/palm toward the middle fingertip (follows the pointing direction).
             var aim = CGVector(dx: 0, dy: -1)
             if valid.count > 2 && valid[2] && valid[1] {
@@ -116,7 +198,8 @@ private final class HandMapper {
                 if l > 0.004 { aim = CGVector(dx: dx / l, dy: dy / l) }
             }
             result.append(HandSlotMap(slot: best, palm: palm, size: max(0.08, h.size), openness: h.openness,
-                                      aim: aim, tips: tips, straights: straights, valid: valid))
+                                      aim: aim, tips: tips, straights: straights, valid: valid,
+                                      chainDirs: chainDirs, depths: depths, foreshorten: foreshorten, middleForeshorten: middleFore))
             if result.count == 2 { break }
         }
 
@@ -192,9 +275,11 @@ final class AvatarSimulator {
 
     private struct Projectile {
         var pos: CGPoint
-        var vel: CGVector
+        var start: CGPoint
+        var target: CGPoint
         var age: Float = 0
         var life: Float
+        var depth: CGFloat = 0
         var color: SIMD3<Float>
         var colors: [SIMD3<Float>]
         var radius: Float
@@ -300,59 +385,90 @@ final class AvatarSimulator {
             for f in 0..<5 { Self.stepAnchor(&anchors[s][f], raw: rawTips[s][f], dt: dt) }
         }
 
-        // 2. Combination detection per hand slot.
+        // 2. Combination detection per hand slot: fingers must really touch.
         for s in 0..<2 {
             combos[s].cooldown = max(0, combos[s].cooldown - dt)
-            var mask = 0
-            var sumPos = CGPoint.zero
-            var n: CGFloat = 0
-            var minP = CGPoint(x: CGFloat.greatestFiniteMagnitude, y: CGFloat.greatestFiniteMagnitude)
-            var maxP = CGPoint(x: -CGFloat.greatestFiniteMagnitude, y: -CGFloat.greatestFiniteMagnitude)
-            for f in 0..<5 where anchors[s][f].strength > 0.4 {
-                mask |= (1 << f)
-                let p = anchors[s][f].pos
-                sumPos.x += p.x; sumPos.y += p.y; n += 1
-                minP.x = min(minP.x, p.x); minP.y = min(minP.y, p.y)
-                maxP.x = max(maxP.x, p.x); maxP.y = max(maxP.y, p.y)
-            }
+            var activeF: [Int] = []
+            for f in 0..<5 where anchors[s][f].strength > 0.4 { activeF.append(f) }
 
-            if popcount(mask) >= 2 && n > 0 {
-                let centroid = CGPoint(x: sumPos.x / n, y: sumPos.y / n)
-                let spread = hypot(maxP.x - minP.x, maxP.y - minP.y)
-                let palm = mapper.slots[s].lastPalm
-                let ps = hypot(mapper.slots[s].palmVel.dx, mapper.slots[s].palmVel.dy)
-                if combos[s].active && combos[s].mask == mask {
-                    let k = CGFloat(1 - exp(-dt * 24))
-                    combos[s].pos.x += (centroid.x - combos[s].pos.x) * k
-                    combos[s].pos.y += (centroid.y - combos[s].pos.y) * k
-                    if spread > 0.62 {
-                        combos[s].active = false
-                        combos[s].charge = 0
-                    } else {
-                        combos[s].charge = min(1, combos[s].charge + dt / 0.72)
-                        // Direction: palm flick, otherwise outward from palm through the fingers.
-                        var dir = CGVector(dx: 0, dy: -1)
-                        if ps > 1.15 {
-                            dir = CGVector(dx: mapper.slots[s].palmVel.dx / ps, dy: mapper.slots[s].palmVel.dy / ps)
-                        } else {
-                            let dx = combos[s].pos.x - palm.x
-                            let dy = combos[s].pos.y - palm.y
-                            let d = hypot(dx, dy)
-                            if d > 0.03 { dir = CGVector(dx: dx / d, dy: dy / d) }
-                        }
-                        if combos[s].charge >= 1 || (primed(s) && ps > 1.25) {
-                            launchCombo(slot: s, def: comboDef(mask: mask), dir: dir, asp: asp)
+            var bestMask = 0
+            var bestCount = 0
+            var bestSpread = CGFloat.greatestFiniteMagnitude
+            var bestCentroid = CGPoint.zero
+            if activeF.count >= 2 {
+                for bits in 1..<32 {
+                    let cnt = popcount(bits)
+                    if cnt < 2 { continue }
+                    var ok = true
+                    var pts: [CGPoint] = []
+                    for f in activeF where (bits & (1 << f)) != 0 { pts.append(anchors[s][f].pos) }
+                    if pts.count != cnt { continue }
+                    var spread: CGFloat = 0
+                    var sumD: CGFloat = 0
+                    var pairs = 0
+                    for i in 0..<pts.count {
+                        for j in (i + 1)..<pts.count {
+                            let d = hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y)
+                            if d > spread { spread = d }
+                            sumD += d; pairs += 1
                         }
                     }
-                } else if combos[s].cooldown <= 0 && spread < 0.55 && popcount(mask) >= 2 {
-                    combos[s].active = true
-                    combos[s].mask = mask
-                    combos[s].pos = centroid
-                    combos[s].charge = 0
-                } else {
-                    combos[s].active = false
-                    combos[s].charge = 0
+                    // Tight touch thresholds (halved vs before) with break/enter hysteresis,
+                    // plus average pairwise distance so 3+ fingers don't count as "together" from far away.
+                    let avg = pairs > 0 ? sumD / CGFloat(pairs) : spread
+                    let holding = combos[s].active && combos[s].mask == bits
+                    let enterLimit: CGFloat = 0.042
+                    let exitLimit: CGFloat = 0.062
+                    let limit = holding ? exitLimit : enterLimit
+                    if spread > limit || avg > limit * 0.82 { ok = false }
+                    if ok {
+                        if cnt > bestCount || (cnt == bestCount && spread < bestSpread) {
+                            bestCount = cnt
+                            bestMask = bits
+                            bestSpread = spread
+                            var cx: CGFloat = 0, cy: CGFloat = 0
+                            for p in pts { cx += p.x; cy += p.y }
+                            bestCentroid = CGPoint(x: cx / CGFloat(pts.count), y: cy / CGFloat(pts.count))
+                        }
+                    }
                 }
+            }
+
+            if bestMask != 0 {
+                if !(combos[s].active && combos[s].mask == bestMask) {
+                    if combos[s].active { combos[s].pos = bestCentroid } // smoothly switches to a new touching set
+                    combos[s].active = true
+                    combos[s].mask = bestMask
+                    if combos[s].charge == 0 { combos[s].pos = bestCentroid }
+                }
+                let k = CGFloat(1 - exp(-dt * 24))
+                combos[s].pos.x += (bestCentroid.x - combos[s].pos.x) * k
+                combos[s].pos.y += (bestCentroid.y - combos[s].pos.y) * k
+                combos[s].charge = min(1, combos[s].charge + dt / 0.85)
+                // Direction = average of the involved straight fingers' own directions.
+                var dir = CGVector(dx: 0, dy: 0)
+                var away: CGFloat = 0
+                var wsum: CGFloat = 0
+                for f in 0..<5 where (bestMask & (1 << f)) != 0 {
+                    if let h = mapped.first(where: { $0.slot == s }) {
+                        let w = max(0.05, h.straights[f])
+                        let d = h.chainDirs[f]
+                        dir.dx += d.dx * w; dir.dy += d.dy * w
+                        let fd = f < h.depths.count ? h.depths[f] : h.foreshorten
+                        away += fd * w
+                        wsum += w
+                    }
+                }
+                if wsum > 0 { away /= wsum }
+                let dl = hypot(dir.dx, dir.dy)
+                if dl < 0.01 { dir = CGVector(dx: 0, dy: -1) } else { dir = CGVector(dx: dir.dx / dl, dy: dir.dy / dl) }
+                let palm = mapper.slots[s].lastPalm
+                let ps = hypot(mapper.slots[s].palmVel.dx, mapper.slots[s].palmVel.dy)
+                // Throw only on an explicit sharp flick / straightening once charged — never by itself.
+                if combos[s].charge >= 0.3 && (ps > 1.15 || combos[s].charge >= 1 && ps > 0.85) {
+                    launchCombo(slot: s, def: comboDef(mask: bestMask), dir: dir, away: away, asp: asp)
+                }
+                _ = palm
             } else {
                 combos[s].active = false
                 combos[s].mask = 0
@@ -360,34 +476,34 @@ final class AvatarSimulator {
             }
         }
 
-        // 3. Update projectiles.
+        // 3. Update projectiles: straight flight to the pre-computed in-world target.
         var pi = 0
         while pi < projectiles.count {
             projectiles[pi].age += dt
-            projectiles[pi].pos.x += projectiles[pi].vel.dx * CGFloat(dt)
-            projectiles[pi].pos.y += projectiles[pi].vel.dy * CGFloat(dt)
-            let drag = CGFloat(exp(-dt * 0.35))
-            projectiles[pi].vel.dx *= drag
-            projectiles[pi].vel.dy *= drag
-            let p = projectiles[pi]
+            let pr = projectiles[pi]
+            let t = min(1, pr.age / max(pr.life, 0.001))
+            let e = CGFloat(1 - pow(1 - t, 2.2))
+            let prevPos = pr.pos
+            projectiles[pi].pos = CGPoint(x: pr.start.x + (pr.target.x - pr.start.x) * e,
+                                          y: pr.start.y + (pr.target.y - pr.start.y) * e)
+            let vx = (projectiles[pi].pos.x - prevPos.x) / CGFloat(max(dt, 0.0001))
+            let vy = (projectiles[pi].pos.y - prevPos.y) / CGFloat(max(dt, 0.0001))
             // Sparks shed along the path.
-            projectiles[pi].sparkAcc += dt * p.speedFactor * 70
+            projectiles[pi].sparkAcc += dt * pr.speedFactor * 70
             while projectiles[pi].sparkAcc >= 1 && particles.count < 130 {
                 projectiles[pi].sparkAcc -= 1
                 let ang = CGFloat.random(in: 0...(2 * .pi))
                 let sp = CGFloat.random(in: 0.08...0.5)
-                let col = p.colors[Int.random(in: 0..<p.colors.count)]
+                let col = pr.colors[Int.random(in: 0..<pr.colors.count)]
                 particles.append(Particle(
-                    pos: CGPoint(x: p.pos.x + CGFloat.random(in: -0.025...0.025), y: p.pos.y + CGFloat.random(in: -0.025...0.025)),
-                    vel: CGVector(dx: cos(ang) * sp + p.vel.dx * 0.12, dy: sin(ang) * sp + p.vel.dy * 0.12),
+                    pos: CGPoint(x: pr.pos.x + CGFloat.random(in: -0.025...0.025), y: pr.pos.y + CGFloat.random(in: -0.025...0.025)),
+                    vel: CGVector(dx: cos(ang) * sp - vx * 0.08, dy: sin(ang) * sp - vy * 0.08),
                     life: 0.34, maxLife: 0.34,
-                    radius: p.radius * Float.random(in: 0.11...0.22), color: col, drag: 1.7
+                    radius: pr.radius * Float.random(in: 0.11...0.22), color: col, drag: 1.7
                 ))
             }
-            let margin: CGFloat = -0.03
-            let out = p.pos.x < margin || p.pos.x > asp - margin || p.pos.y < margin || p.pos.y > 1 - margin
-            if p.age >= p.life || out {
-                detonate(p, asp: asp)
+            if pr.age >= pr.life {
+                detonate(pr, asp: asp)
                 projectiles.remove(at: pi)
             } else {
                 pi += 1
@@ -445,26 +561,28 @@ final class AvatarSimulator {
                 let a = anchors[s][f]
                 guard a.strength > 0.01 else { continue }
                 let inCombo = combos[s].active && ((combos[s].mask & (1 << f)) != 0)
-                let rad: Float = 0.027 * (0.55 + 0.45 * a.strength) * (inCombo ? 0.72 : 1.0)
+                let rad: Float = 0.032 * (0.55 + 0.45 * a.strength) * (inCombo ? 0.72 : 1.0)
                 let pulse: Float = 1 + 0.06 * sin(time * 9.0 + Float(f) * 1.7 + Float(s) * 2.0)
                 let col = Self.elementColors[f]
-                push(a.pos, rad * pulse, col, 1.1 * a.strength, Self.elementKinds[f], Float(f) * 1.3 + Float(s) * 2.4)
-                if f == 0 || f == 1 {
-                    // Extra flickering halo for lightning and fire.
-                    push(a.pos, rad * 1.55, col, 0.28 * a.strength, 4, time * 22.0 + Float(f))
-                }
+                // Same volumetric energy sphere as Gojo, just tinted per element.
+                push(a.pos, rad * pulse, col, 1.15 * a.strength, 0, Float(f) * 1.3 + Float(s) * 2.4, 0.18, 0.28)
+                push(a.pos, rad * 0.48 * pulse, col, 0.45 * a.strength, 2, time * 12.0 + Float(f), 0.2, 0.15)
             }
         }
 
-        // Combination cores + arcs between the fingers feeding them.
+        // Combination cores + arcs between the fingers feeding them (same sphere look as Gojo).
         for s in 0..<2 where combos[s].active {
             let def = comboDef(mask: combos[s].mask)
             let c = combos[s].pos
             let ch = combos[s].charge
             let main = def.colors[0]
             let pulse: Float = 1 + 0.05 * sin(time * (16 + ch * 20))
-            let rad = def.radius * (0.55 + 0.45 * ch) * pulse
-            push(c, rad, main, 0.9 + 1.0 * ch, 1, ch * 6.0 + time * 0.5, ch, 0.3)
+            // Combo sphere: smaller than before and matching Gojo's look.
+            let small: Float = 0.42
+            let rad = def.radius * small * (0.55 + 0.45 * ch) * pulse
+            // Same volumetric sphere shader as Gojo's blue/red fingerprints.
+            push(c, rad, main, 0.95 + 0.95 * ch, 0, ch * 6.0 + time * 0.5, ch, 0.3)
+            push(c, rad * 1.45, main, (0.95 + 0.95 * ch) * 0.28, 4, time * 1.3 + Float(s))
             // Inward-streaming motes between fingers and the core.
             for f in 0..<5 where (combos[s].mask & (1 << f)) != 0 {
                 let p = anchors[s][f].pos
@@ -477,12 +595,10 @@ final class AvatarSimulator {
                     let len = max(hypot(nx, ny), 0.001)
                     let pos = CGPoint(x: p.x + dx * t + nx / len * wob, y: p.y + dy * t + ny / len * wob)
                     let flick = 0.55 + 0.45 * Float(sin(Double(time) * 33.0 + Double(k + f)))
-                    push(pos, 0.009, Self.elementColors[f], 0.95 * flick * (0.4 + 0.6 * ch), 4, time * 18.0 + Float(k + f))
+                    push(pos, 0.008, Self.elementColors[f], 0.85 * flick * (0.4 + 0.6 * ch), 4, time * 18.0 + Float(k + f))
                 }
             }
-            if ch > 0.25 {
-                rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Float(Float(def.radius) * 2.4), thick: 0.10, color: main, strength: 0.28 * ch))
-            }
+            // (kept compact: combination ring pulses are driven by the shader, no extra ring spam)
         }
 
         // Projectiles.
@@ -490,16 +606,20 @@ final class AvatarSimulator {
             let prog = min(1, p.age / max(p.life, 0.001))
             let main = p.color
             let pulse: Float = 1 + 0.07 * sin(time * 28 + p.seed)
-            push(p.pos, p.radius * pulse, main, 1.65, 2, p.seed * 6.0 + time * 2.0, 0.55 + 0.35 * (1 - prog), 0.75)
-            push(p.pos, p.radius * 0.55, splash, 0.9, 2, p.seed * 6.0 + 1.0, 0.4, 0.35)
-            // Short glowing tail samples.
+            // Shrinks when flying into the scene (depth), stays full size along the screen.
+            let depthScale = Float(1 - 0.5 * p.depth * CGFloat(prog))
+            let r = p.radius * 0.62 * pulse * depthScale
+            push(p.pos, r, main, 1.65, 2, p.seed * 6.0 + time * 2.0, 0.55 + 0.35 * (1 - prog), 0.75)
+            push(p.pos, r * 0.55, splash, 0.9, 2, p.seed * 6.0 + 1.0, 0.4, 0.35)
+            // Short glowing tail samples along the flight line back toward the start.
+            let fdx = p.target.x - p.start.x, fdy = p.target.y - p.start.y
+            let fl = max(hypot(fdx, fdy), 0.001)
             for k in 1...5 {
-                let back = CGFloat(k) * 0.028
-                let spd = max(hypot(p.vel.dx, p.vel.dy), 0.001)
-                let tp = CGPoint(x: p.pos.x - p.vel.dx / spd * back, y: p.pos.y - p.vel.dy / spd * back)
+                let back = CGFloat(k) * 0.026 * depthScale
+                let tp = CGPoint(x: p.pos.x - fdx / fl * back, y: p.pos.y - fdy / fl * back)
                 let f = Float(k) / 5.0
                 let col = p.colors[Int((p.seed * 7 + Float(k)).truncatingRemainder(dividingBy: Float(p.colors.count)))]
-                push(tp, p.radius * (0.72 - 0.5 * f), col, 0.95 * (1 - f), 4, p.seed + Float(k) * 0.6)
+                push(tp, r * (0.72 - 0.5 * f), col, 0.95 * (1 - f), 4, p.seed + Float(k) * 0.6)
             }
         }
 
@@ -534,17 +654,16 @@ final class AvatarSimulator {
         combos[s].charge > 0.18
     }
 
-    private func launchCombo(slot s: Int, def: ComboDef, dir: CGVector, asp: CGFloat) {
+    private func launchCombo(slot s: Int, def: ComboDef, dir: CGVector, away: CGFloat, asp: CGFloat) {
         let c = combos[s].pos
         combos[s].active = false
-        combos[s].cooldown = 0.55
+        combos[s].cooldown = 0.5
         combos[s].charge = 0
-        let speed = CGFloat(def.speed)
+        let plan = planShot(from: c, dir: dir, away: away, asp: asp, speed: CGFloat(def.speed))
         projectiles.append(Projectile(
-            pos: c, vel: CGVector(dx: dir.dx * speed, dy: dir.dy * speed),
-            age: 0, life: 0.85, color: def.colors[0], colors: def.colors,
-            radius: def.radius, speedFactor: def.sparks / 150.0, name: def.name,
-            sparkAcc: 0, seed: Float.random(in: 0...100)
+            pos: c, start: plan.start, target: plan.target, age: 0, life: plan.duration, depth: plan.depth,
+            color: def.colors[0], colors: def.colors, radius: def.radius * 0.62,
+            speedFactor: def.sparks / 150.0, name: def.name, sparkAcc: 0, seed: Float.random(in: 0...100)
         ))
         hapticOut = def.name == "Состояние Аватара" ? 3 : 2
         flash = max(flash, def.name == "Состояние Аватара" ? 0.45 : 0.22)
@@ -593,6 +712,7 @@ final class IronManSimulator {
         var active: Bool = false
         var openHold: Float = 0
         var cooldown: Float = 0
+        var away: CGFloat = 0
     }
 
     private struct Particle {
@@ -617,9 +737,11 @@ final class IronManSimulator {
 
     private struct Projectile {
         var pos: CGPoint
-        var vel: CGVector
+        var start: CGPoint
+        var target: CGPoint
         var age: Float = 0
         var life: Float = 0.6
+        var depth: CGFloat = 0
         var radius: Float = 0.065
         var sparkAcc: Float = 0
         var heavy: Bool = false
@@ -641,6 +763,8 @@ final class IronManSimulator {
     private var beamTime: Float = 0
     private var beamOrigin = CGPoint.zero
     private var beamDir = CGVector(dx: 0, dy: -1)
+    private var beamTarget = CGPoint.zero
+    private var beamAway: CGFloat = 0
     private let beamDuration: Float = 0.62
 
     private let cyan = SIMD3<Float>(0.42, 0.88, 1.0)
@@ -685,16 +809,19 @@ final class IronManSimulator {
         var rawPalm = [CGPoint?](repeating: nil, count: 2)
         var rawOpen = [Bool](repeating: false, count: 2)
         var rawAim = [CGVector](repeating: CGVector(dx: 0, dy: -1), count: 2)
+        var rawAway = [CGFloat](repeating: 0, count: 2)
         for h in mapped {
             rawPalm[h.slot] = h.palm
             rawOpen[h.slot] = h.openness > 0.30
             rawAim[h.slot] = h.aim
+            rawAway[h.slot] = h.depths.count > 2 ? max(h.depths[2], h.depths[1]) : h.foreshorten
         }
         for s in 0..<2 {
             Self.stepPalm(&palms[s], raw: rawPalm[s], open: rawOpen[s], dt: dt)
             let kAim = CGFloat(1 - exp(-dt * 12))
             palmAim[s].dx += (rawAim[s].dx - palmAim[s].dx) * kAim
             palmAim[s].dy += (rawAim[s].dy - palmAim[s].dy) * kAim
+            palms[s].away += (rawAway[s] - palms[s].away) * kAim
         }
 
         // Palm repulsors: an open palm with a strong forward thrust fires.
@@ -707,10 +834,12 @@ final class IronManSimulator {
                 // Direction follows where the palm/fingers point, swipe only pulls the trigger.
                 let ax = palmAim[s].dx, ay = palmAim[s].dy
                 let al = hypot(ax, ay)
-                let dir = al > 0.05 ? CGVector(dx: ax / al, dy: ay / al) : CGVector(dx: p.vel.dx / speed, dy: p.vel.dy / speed)
+                let fallback = speed > 0.001 ? CGVector(dx: p.vel.dx / speed, dy: p.vel.dy / speed) : CGVector(dx: 0, dy: -1)
+                let dir = al > 0.05 ? CGVector(dx: ax / al, dy: ay / al) : fallback
+                let plan = planShot(from: p.pos, dir: dir, away: p.away, asp: asp, speed: 2.3)
                 projectiles.append(Projectile(
-                    pos: p.pos, vel: CGVector(dx: dir.dx * 2.9, dy: dir.dy * 2.9),
-                    age: 0, life: 0.72, radius: 0.062, sparkAcc: 0, heavy: false
+                    pos: p.pos, start: plan.start, target: plan.target,
+                    age: 0, life: plan.duration, depth: plan.depth, radius: 0.062, sparkAcc: 0, heavy: false
                 ))
                 hapticOut = 2
                 flash = max(flash, 0.16)
@@ -732,16 +861,21 @@ final class IronManSimulator {
                 unibeamPos.y += (mid.y - unibeamPos.y) * k
                 unibeamCharge = min(1, unibeamCharge + dt / 1.15)
                 if unibeamCharge >= 1 {
-                    // Fire! Beam aimed toward the centre of the screen (visually "at the viewer").
-                    let tx = asp * 0.5 - unibeamPos.x
-                    let ty = 0.5 - unibeamPos.y
-                    let len = hypot(tx, ty)
-                    if len > 0.02 {
-                        beamDir = CGVector(dx: tx / len, dy: ty / len)
+                    // Fire along the direction the palms are pointing (into the wall if aiming ahead).
+                    let ax = palmAim[0].dx + palmAim[1].dx
+                    let ay = palmAim[0].dy + palmAim[1].dy
+                    let len = hypot(ax, ay)
+                    if len > 0.05 {
+                        beamDir = CGVector(dx: ax / len, dy: ay / len)
                     } else {
-                        beamDir = CGVector(dx: 0, dy: -1)
+                        let dx = asp * 0.5 - unibeamPos.x, dy = 0.5 - unibeamPos.y
+                        let l2 = hypot(dx, dy)
+                        beamDir = l2 > 0.02 ? CGVector(dx: dx / l2, dy: dy / l2) : CGVector(dx: 0, dy: -1)
                     }
                     beamOrigin = unibeamPos
+                    let plan = planShot(from: beamOrigin, dir: beamDir, away: (palms[0].away + palms[1].away) * 0.5, asp: asp, speed: 3.6)
+                    beamTarget = plan.target
+                    beamAway = plan.depth
                     beamTime = beamDuration
                     unibeamCharge = 0
                     hapticOut = 3
@@ -763,8 +897,9 @@ final class IronManSimulator {
             beamTime -= dt
             let prog = 1 - beamTime / beamDuration
             if particles.count < 120 {
+                let beamLen = max(0.18, hypot(beamTarget.x - beamOrigin.x, beamTarget.y - beamOrigin.y))
                 for _ in 0..<3 {
-                    let along = CGFloat.random(in: 0.1...1.35)
+                    let along = CGFloat.random(in: 0.02...beamLen)
                     let spread: CGFloat = 0.06
                     let p = CGPoint(x: beamOrigin.x + beamDir.dx * along + CGFloat.random(in: -spread...spread),
                                     y: beamOrigin.y + beamDir.dy * along + CGFloat.random(in: -spread...spread))
@@ -785,8 +920,14 @@ final class IronManSimulator {
         var pi = 0
         while pi < projectiles.count {
             projectiles[pi].age += dt
-            projectiles[pi].pos.x += projectiles[pi].vel.dx * CGFloat(dt)
-            projectiles[pi].pos.y += projectiles[pi].vel.dy * CGFloat(dt)
+            let pr = projectiles[pi]
+            let t = min(1, pr.age / max(pr.life, 0.001))
+            let e = CGFloat(1 - pow(1 - t, 2.2))
+            let prev = pr.pos
+            projectiles[pi].pos = CGPoint(x: pr.start.x + (pr.target.x - pr.start.x) * e,
+                                          y: pr.start.y + (pr.target.y - pr.start.y) * e)
+            let vx = (projectiles[pi].pos.x - prev.x) / CGFloat(max(dt, 0.0001))
+            let vy = (projectiles[pi].pos.y - prev.y) / CGFloat(max(dt, 0.0001))
             let p = projectiles[pi]
             projectiles[pi].sparkAcc += dt * 80
             while projectiles[pi].sparkAcc >= 1 && particles.count < 120 {
@@ -795,14 +936,12 @@ final class IronManSimulator {
                 let sp = CGFloat.random(in: 0.1...0.5)
                 particles.append(Particle(
                     pos: CGPoint(x: p.pos.x + CGFloat.random(in: -0.02...0.02), y: p.pos.y + CGFloat.random(in: -0.02...0.02)),
-                    vel: CGVector(dx: cos(ang) * sp - p.vel.dx * 0.1, dy: sin(ang) * sp - p.vel.dy * 0.1),
+                    vel: CGVector(dx: cos(ang) * sp - vx * 0.1, dy: sin(ang) * sp - vy * 0.1),
                     life: 0.3, maxLife: 0.3, radius: Float.random(in: 0.006...0.012),
                     color: Float.random(in: 0...1) < 0.4 ? hotCore : cyan, drag: 1.9
                 ))
             }
-            let margin: CGFloat = -0.03
-            let out = p.pos.x < margin || p.pos.x > asp - margin || p.pos.y < margin || p.pos.y > 1 - margin
-            if p.age >= p.life || out {
+            if p.age >= p.life {
                 detonate(p, asp: asp)
                 projectiles.remove(at: pi)
             } else { pi += 1 }
@@ -863,11 +1002,12 @@ final class IronManSimulator {
             let origin = beamOrigin
             push(origin, 0.11 + 0.05 * sin(time * 30), hotCore, 2.4 * grow, 10, time * 3, 1.0, 1.0)
             push(origin, 0.24 * grow, cyan, 1.2 * grow, 2, time * 5, 0.9, 0.8)
-            // Chain of overlapping orbs forms the beam.
-            let count = 8
+            // Chain of overlapping orbs forms the beam, ending at the computed impact point.
+            let beamLen = max(0.18, min(1.7, hypot(beamTarget.x - beamOrigin.x, beamTarget.y - beamOrigin.y)))
+            let count = max(5, min(14, Int(beamLen / 0.11)))
             for k in 0..<count {
-                let t = CGFloat(k) / CGFloat(count - 1)
-                let along = 0.02 + t * 1.35
+                let t = CGFloat(k) / CGFloat(max(1, count - 1))
+                let along = 0.02 + t * (beamLen - 0.02)
                 let p = CGPoint(x: origin.x + dir.dx * along, y: origin.y + dir.dy * along)
                 let taper: Float = 1.0 - 0.55 * Float(t)
                 let wob: Float = 1 + 0.08 * sin(time * 38 + Float(k))

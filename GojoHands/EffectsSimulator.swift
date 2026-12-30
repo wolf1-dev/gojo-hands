@@ -43,6 +43,7 @@ final class EffectsSimulator {
         var openness: Float = 0
         var aim: CGVector = CGVector(dx: 0, dy: -1)
         var aimForeshorten: CGFloat = 0
+        var maxRatio: [CGFloat] = [0, 0, 0, 0, 0]
     }
 
     private struct Ring {
@@ -91,6 +92,7 @@ final class EffectsSimulator {
         /// 5 straightness values (0 curled .. 1 straight).
         var straights: [CGFloat]
         var fingerValid: [Bool]
+        var depths: [CGFloat]
     }
 
     private enum Phase {
@@ -126,6 +128,8 @@ final class EffectsSimulator {
     private var projectileCharge: Float = 0
     private var projectileDir = CGVector(dx: 0, dy: -1)
     private var projectileAway: CGFloat = 0
+    private var flightStart = CGPoint.zero
+    private var flightMaxDist: CGFloat = .greatestFiniteMagnitude
     private var trail: [TrailSample] = []
     private var blastPos = CGPoint.zero
 
@@ -227,16 +231,31 @@ final class EffectsSimulator {
                 var tips: [CGPoint] = []
                 var straights: [CGFloat] = []
                 var valids: [Bool] = []
-                for f in allFingers {
+                var depths: [CGFloat] = []
+                for (fi, f) in allFingers.enumerated() {
                     if f.valid {
                         let t = map(f.tip), p = map(f.pip), m = map(f.mcp)
+                        let st = straight(t, p, m)
+                        let dx = t.x - m.x, dy = t.y - m.y
+                        let flen = hypot(dx, dy)
                         tips.append(t)
-                        straights.append(straight(t, p, m))
+                        straights.append(st)
                         valids.append(true)
+                        // Adaptive foreshortening (Vision) or true neural 3D depth.
+                        let ratio = flen / max(0.06, h.size)
+                        var ref = handSlots[best].maxRatio[fi]
+                        if ref < 0.05 { ref = max(0.80, ratio) }
+                        ref = max(ratio, ref - CGFloat(dt) * 0.06)
+                        handSlots[best].maxRatio[fi] = ref
+                        let ratioFore = max(0, min(1, (1 - ratio / max(ref, 0.05)) / 0.55))
+                        let straightK = max(0, min(1, (st - 0.72) / 0.24))
+                        let neural = f.depth > 0.02 ? f.depth * straightK : ratioFore * straightK
+                        depths.append(max(0, min(1, neural)))
                     } else {
                         tips.append(palm)
                         straights.append(0)
                         valids.append(false)
+                        depths.append(0)
                     }
                 }
                 let iTip = tips[1], iPip = map(h.index.pip), iMcp = map(h.index.mcp)
@@ -259,7 +278,7 @@ final class EffectsSimulator {
                 // Aim from the currently used finger (index/middle/ring), not always index.
                 let af = chosenBlue[best]
                 let aTip = af == 1 ? iTip : (af == 2 ? mTip : tips[3])
-                let aBase: CGPoint = af == 1 ? iPip : (af == 2 ? mPip : palm)
+                let aBase: CGPoint = af == 1 ? iMcp : (af == 2 ? mMcp : map(h.ring.mcp))
                 let rawAim = CGVector(dx: aTip.x - aBase.x, dy: aTip.y - aBase.y)
                 let aimLen = hypot(rawAim.dx, rawAim.dy)
                 if aimLen > 0.006 {
@@ -268,9 +287,8 @@ final class EffectsSimulator {
                     handSlots[best].aim = CGVector(dx: handSlots[best].aim.dx + (nd.dx - handSlots[best].aim.dx) * kA,
                                                    dy: handSlots[best].aim.dy + (nd.dy - handSlots[best].aim.dy) * kA)
                 }
-                // Foreshortening: a finger pointing into the screen looks short relative to the palm.
-                let rel = aimLen / max(0.02, h.size)
-                handSlots[best].aimForeshorten = max(0, min(1, (0.95 - rel) / 0.55))
+                // Depth of the aiming finger (neural 3D or adaptive foreshortening).
+                handSlots[best].aimForeshorten = depths[af]
                 let ok = CGFloat(1 - exp(-dt * 12))
                 handSlots[best].openness += Float(h.openness - CGFloat(handSlots[best].openness)) * Float(ok)
 
@@ -285,7 +303,8 @@ final class EffectsSimulator {
                     openness: h.openness,
                     tips: tips,
                     straights: straights,
-                    fingerValid: valids
+                    fingerValid: valids,
+                    depths: depths
                 ))
                 if result.count == 2 { break }
             }
@@ -825,11 +844,11 @@ final class EffectsSimulator {
             if dl < 0.01 { dir = CGVector(dx: 0, dy: -1) } else { dir = CGVector(dx: dir.dx / dl, dy: dir.dy / dl) }
             // Finger pointing into the screen (toward the wall) => fly toward the vanishing point and shrink.
             let away = hs.aimForeshorten
-            if away > 0.35 {
+            if away > 0.22 {
                 let vp = CGPoint(x: asp * 0.5, y: 0.5)
                 let tx = vp.x - purplePos.x, ty = vp.y - purplePos.y
                 let tl = max(0.001, hypot(tx, ty))
-                let blend = away * 0.85
+                let blend = away * 0.72
                 dir = CGVector(dx: dir.dx * (1 - blend) + tx / tl * blend,
                                dy: dir.dy * (1 - blend) + ty / tl * blend)
                 let nl = max(0.01, hypot(dir.dx, dir.dy))
@@ -849,6 +868,8 @@ final class EffectsSimulator {
         projectileCharge = purpleCharge
         projectileDir = direction
         projectileAway = away
+        flightStart = purplePos
+        flightMaxDist = away > 0.22 ? CGFloat(0.085 + 0.10 * (1 - away)) : .greatestFiniteMagnitude
         trail.removeAll()
         flash = max(flash, 0.18)
         shake = max(shake, 0.45)
@@ -885,7 +906,8 @@ final class EffectsSimulator {
 
         let margin: CGFloat = -0.02
         let outOfBounds = projectilePos.x < margin || projectilePos.x > asp - margin || projectilePos.y < margin || projectilePos.y > 1 - margin
-        if phaseTime >= flightMaxTime || outOfBounds {
+        let reachedWall = hypot(projectilePos.x - flightStart.x, projectilePos.y - flightStart.y) >= flightMaxDist
+        if phaseTime >= flightMaxTime || outOfBounds || reachedWall {
             detonate(asp: asp)
         }
     }

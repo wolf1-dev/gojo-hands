@@ -184,9 +184,11 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        // Orb array is up to 96 * 48 = 4608 bytes, above Metal's 4 KB setFragmentBytes limit.
+        let orbBytes = orbs.count * MemoryLayout<OrbGPU>.stride
         orbs.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                encoder.setFragmentBytes(base, length: raw.count, index: 1)
+            if let base = raw.baseAddress, let orbBuf = device.makeBuffer(bytes: base, length: orbBytes, options: .storageModeShared) {
+                encoder.setFragmentBuffer(orbBuf, offset: 0, index: 1)
             }
         }
         encoder.setFragmentTexture(camTexture, index: 0)

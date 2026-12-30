@@ -12,6 +12,8 @@ struct FingerPose {
     var mcp: CGPoint = .zero
     var tipConfidence: Float = 0
     var valid: Bool = false
+    /// How much the finger points into the scene (0 = sideways along the screen, 1 = straight into a wall in front).
+    var depth: CGFloat = 0
 }
 
 /// Hand landmarks in image-normalized coordinates (top-left origin, not mirrored).

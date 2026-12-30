@@ -51,7 +51,7 @@ final class AppSettings: ObservableObject {
     }
 
     private init() {
-        let d = UserDefaults.standard.string(forKey: "detector").flatMap(HandDetectorKind.init(rawValue:)) ?? .vision
+        let d = UserDefaults.standard.string(forKey: "detector").flatMap(HandDetectorKind.init(rawValue:)) ?? .neural
         detector = d
         let f = UserDefaults.standard.integer(forKey: "fps")
         fps = CameraFPS(rawValue: f) ?? .fps60

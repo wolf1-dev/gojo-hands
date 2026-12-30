@@ -116,31 +116,54 @@ final class NeuralHandRefiner {
             (CGFloat(cam[1] + s * p.0), CGFloat(cam[2] + s * p.1))
         }
 
-        // Привязка к координатам кадра через запястье и MCP среднего пальца Vision.
-        // В pose MCP среднего — это pose.middle.mcp, запястье — pose.wrist.
+        // Привязываем нейро-скелет к кадру ТОЛЬКО по запястью и масштабу кисти.
+        // Раньше жёстко совмещались ещё и углы запястье→MCP среднего с Vision —
+        // из-за этого результат был просто копией Vision (та же форма пальцев).
+        // Теперь ориентация и форма пальцев полностью от модели.
         let mWrist = proj[0]
         let mMid = proj[10] // middle MCP
         let vWrist = pose.wrist
         let vMid = pose.middle.mcp
-        let mdx = mMid.0 - mWrist.0, mdy = mMid.1 - mWrist.1
-        let vdx = vMid.x - vWrist.x, vdy = vMid.y - vWrist.y
-        let mlen = max(hypot(mdx, mdy), 1e-5)
-        let vlen = max(hypot(vdx, vdy), 1e-5)
-        let scale = vlen / mlen
-        let ang = atan2(vdy, vdx) - atan2(mdy, mdx)
-        let ca = cos(ang), sa = sin(ang)
+        let mlen = max(hypot(mMid.0 - mWrist.0, mMid.1 - mWrist.1), 1e-5)
+        let vlen = max(hypot(vMid.x - vWrist.x, vMid.y - vWrist.y), 1e-5)
+        let scale = max(0.25, min(4.0, vlen / mlen))
         func mapPt(_ p: (CGFloat, CGFloat)) -> CGPoint {
-            let x = (p.0 - mWrist.0) * scale
-            let y = (p.1 - mWrist.1) * scale
-            return CGPoint(x: vWrist.x + x * ca - y * sa, y: vWrist.y + x * sa + y * ca)
+            CGPoint(x: vWrist.x + (p.0 - mWrist.0) * scale,
+                    y: vWrist.y + (p.1 - mWrist.1) * scale)
         }
+
+        // Реальная глубина пальца из 3D-скелета: насколько кончик уходит вглубь
+        // относительно плоскости экрана. Даёт честный полёт снаряда «в стену».
+        var fingerDepth = [CGFloat](repeating: 0, count: 5)
+        for idx in 0..<5 {
+            let mcp = joints3D[1 + idx * 4]
+            let tip = joints3D[4 + idx * 4]
+            let dx = tip.0 - mcp.0, dy = tip.1 - mcp.1, dz = tip.2 - mcp.2
+            let len = max(1e-4, (dx * dx + dy * dy + dz * dz).squareRoot())
+            fingerDepth[idx] = CGFloat(min(1, max(0, abs(dz) / len)))
+        }
+
+        // Проверка адекватности: суставы должны быть конечными и не разлетаться
+        // на десятки экранов (иначе модель не загрузилась/кроп пустой — оставляем Vision).
+        var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+        for p in proj {
+            let q = mapPt(p)
+            guard q.x.isFinite, q.y.isFinite else { return nil }
+            minX = min(minX, q.x); maxX = max(maxX, q.x)
+            minY = min(minY, q.y); maxY = max(maxY, q.y)
+        }
+        let diag = hypot(maxX - minX, maxY - minY)
+        guard diag > 1e-4, diag < 2.2 else { return nil }
 
         func finger(_ idx: Int) -> FingerPose {
             // idx 0..4 -> суставы: 1+4*idx ... 4+4*idx (21-точечная схема)
             let off = 1 + idx * 4
             let mcp = mapPt(proj[off]), pip = mapPt(proj[off + 1])
             let dip = mapPt(proj[off + 2]), tip = mapPt(proj[off + 3])
-            return FingerPose(tip: tip, dip: dip, pip: pip, mcp: mcp, tipConfidence: 0.95, valid: true)
+            var f = FingerPose(tip: tip, dip: dip, pip: pip, mcp: mcp, tipConfidence: 0.95, valid: true)
+            f.depth = fingerDepth[idx]
+            return f
         }
 
         var result = pose
@@ -150,7 +173,7 @@ final class NeuralHandRefiner {
         result.ring = finger(3)
         result.little = finger(4)
         result.wrist = mapPt(proj[0])
-        result.palm = mapPt((CGFloat(palmMid.0), CGFloat(palmMid.1)))
+        result.palm = mapPt((CGFloat(palmMid.0 * s + cam[1]), CGFloat(palmMid.1 * s + cam[2])))
         result.valid = true
         return result
     }
@@ -168,7 +191,9 @@ final class NeuralHandRefiner {
         let cx = (minX + maxX) / 2, cy = (minY + maxY) / 2
         let side = max(maxX - minX, maxY - minY) * 1.35 + 0.08
         let px = cx * CGFloat(W), py = cy * CGFloat(H)
-        let ps = side * CGFloat(max(W, H))
+        // Кроп 4:3 под вход модели (192x144), не растягиваем квадрат в прямоугольник.
+        let regionW = side * CGFloat(W)
+        let regionH = regionW * CGFloat(inputH) / CGFloat(inputW)
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -187,8 +212,8 @@ final class NeuralHandRefiner {
         for y in 0..<inputH {
             for x in 0..<inputW {
                 // координата пикселя в кадре (учёт ориентации камеры — по центру кропа)
-                let u = px + (CGFloat(x) / CGFloat(inputW) - 0.5) * ps
-                let v = py + (CGFloat(y) / CGFloat(inputH) - 0.5) * ps
+                let u = px + (CGFloat(x) / CGFloat(inputW) - 0.5) * regionW
+                let v = py + (CGFloat(y) / CGFloat(inputH) - 0.5) * regionH
                 let sx = max(0, min(W - 1, Int(u)))
                 let sy = max(0, min(H - 1, Int(v)))
                 let p = ptr + sy * bpr + sx * bpp
