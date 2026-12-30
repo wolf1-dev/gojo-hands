@@ -32,19 +32,11 @@ final class FrameStore {
     }
 
     func update(buffer newBuffer: CVPixelBuffer?, imageAspect newAspect: CGFloat, hands newHands: [HandPose]) {
-        var old: CVPixelBuffer?
         lock.lock()
-        old = buffer
-        if let nb = newBuffer {
-            CFRetain(nb)
-        }
         buffer = newBuffer
         imageAspect = newAspect
         hands = newHands
         lock.unlock()
-        if let old = old {
-            CFRelease(old)
-        }
     }
 
     func setMirrored(_ value: Bool) {
@@ -55,19 +47,13 @@ final class FrameStore {
 
     func snapshot() -> Snapshot {
         lock.lock()
-        let b = buffer
-        if let b = b {
-            CFRetain(b)
-        }
-        let snap = Snapshot(buffer: b, imageAspect: imageAspect, hands: hands, mirrored: mirrored)
+        let snap = Snapshot(buffer: buffer, imageAspect: imageAspect, hands: hands, mirrored: mirrored)
         lock.unlock()
         return snap
     }
 
+    /// Kept for API compatibility — ARC manages Core Foundation buffer lifetimes in Swift.
     func release(_ buffer: CVPixelBuffer?) {
-        if let buffer = buffer {
-            CFRelease(buffer)
-        }
     }
 }
 
