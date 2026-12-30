@@ -149,7 +149,6 @@ struct MetalCameraView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
         view.preferredFramesPerSecond = 120
-        view.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         view.isOpaque = true
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = false

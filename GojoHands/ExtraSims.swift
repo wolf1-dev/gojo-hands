@@ -472,7 +472,7 @@ final class AvatarSimulator {
                 }
             }
             if ch > 0.25 {
-                rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Double(Float(def.radius) * 2.4), thick: 0.10, color: main, strength: 0.28 * ch))
+                rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Float(Float(def.radius) * 2.4), thick: 0.10, color: main, strength: 0.28 * ch))
             }
         }
 
@@ -540,8 +540,8 @@ final class AvatarSimulator {
         hapticOut = def.name == "Состояние Аватара" ? 3 : 2
         flash = max(flash, def.name == "Состояние Аватара" ? 0.45 : 0.22)
         shake = max(shake, 0.45)
-        rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Double(def.radius) * 4.0, thick: 0.09, color: def.colors[0], strength: 1.1))
-        rings.append(Ring(pos: c, t: 0, delay: 0.03, maxR: Double(def.radius) * 2.6, thick: 0.12, color: splash, strength: 0.8))
+        rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Float(def.radius) * 4.0, thick: 0.09, color: def.colors[0], strength: 1.1))
+        rings.append(Ring(pos: c, t: 0, delay: 0.03, maxR: Float(def.radius) * 2.6, thick: 0.12, color: splash, strength: 0.8))
         spawnBurst(at: c, count: 22, speedRange: 0.3...1.0, lifeRange: 0.25...0.55, colors: def.colors, radius: 0.009 * def.radius / 0.08)
     }
 
@@ -549,9 +549,9 @@ final class AvatarSimulator {
         let c = CGPoint(x: min(max(p.pos.x, 0.06), max(0.07, asp - 0.06)),
                         y: min(max(p.pos.y, 0.08), 0.92))
         let main = p.color
-        rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Double(p.radius) * 8.5, thick: 0.07, color: main, strength: 1.5))
-        rings.append(Ring(pos: c, t: 0, delay: 0.04, maxR: Double(p.radius) * 5.5, thick: 0.10, color: splash, strength: 1.1))
-        rings.append(Ring(pos: c, t: 0, delay: 0.10, maxR: Double(p.radius) * 11.0, thick: 0.045, color: p.colors.last ?? main, strength: 0.7))
+        rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Float(p.radius) * 8.5, thick: 0.07, color: main, strength: 1.5))
+        rings.append(Ring(pos: c, t: 0, delay: 0.04, maxR: Float(p.radius) * 5.5, thick: 0.10, color: splash, strength: 1.1))
+        rings.append(Ring(pos: c, t: 0, delay: 0.10, maxR: Float(p.radius) * 11.0, thick: 0.045, color: p.colors.last ?? main, strength: 0.7))
         spawnBurst(at: c, count: 46, speedRange: 0.4...2.2, lifeRange: 0.3...0.8, colors: p.colors, radius: 0.010)
         flash = max(flash, 0.68)
         shake = max(shake, 0.75)
@@ -833,7 +833,7 @@ final class IronManSimulator {
             push(c, 0.045 + 0.095 * ch, cyan, 0.9 + 1.1 * ch, 10, time * 2.2, 0.5 + 0.5 * ch, 0.8)
             push(c, 0.030 + 0.030 * ch, hotCore, 1.1 * ch, 4, time * 16.0)
             if ch > 0.2 && (Int(time * 20) % 3 == 0) {
-                rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Double(0.10 + 0.16 * ch), thick: 0.09, color: cyan, strength: 0.35 * ch))
+                rings.append(Ring(pos: c, t: 0, delay: 0, maxR: Float(0.10 + 0.16 * ch), thick: 0.09, color: cyan, strength: 0.35 * ch))
             }
         }
         if beamTime > 0 {

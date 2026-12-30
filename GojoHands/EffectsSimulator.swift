@@ -530,8 +530,11 @@ final class EffectsSimulator {
         if phase == .charged {
             let unstable = max(0, purpleCharge - 0.72) / 0.28
             let jitterAmp = 0.0035 + 0.0075 * unstable
-            let jx = CGFloat(sin(time * 43.0) * 0.6 + sin(time * 71.0) * 0.4) * jitterAmp
-            let jy = CGFloat(cos(time * 37.0) * 0.6 + sin(time * 59.0) * 0.4) * jitterAmp
+            let jxAmp = CGFloat(jitterAmp)
+            let rawX = sin(time * 43.0) * 0.6 + sin(time * 71.0) * 0.4
+            let rawY = cos(time * 37.0) * 0.6 + sin(time * 59.0) * 0.4
+            let jx = CGFloat(rawX) * jxAmp
+            let jy = CGFloat(rawY) * jxAmp
             let center = CGPoint(x: purplePos.x + jx, y: purplePos.y + jy)
             let rad: Float = 0.034 + 0.066 * purpleCharge
             let pulse: Float = 1 + 0.05 * sin(time * (15 + purpleCharge * 30))
@@ -553,7 +556,7 @@ final class EffectsSimulator {
                 let p = CGPoint(x: center.x + cos(ang) * dist, y: center.y + sin(ang) * dist)
                 let toCenter = CGVector(dx: center.x - p.x, dy: center.y - p.y)
                 let len = max(hypot(toCenter.dx, toCenter.dy), 0.001)
-                let speed = 0.55 + purpleCharge * 0.7
+                let speed: CGFloat = CGFloat(0.55 + purpleCharge * 0.7)
                 let col = Float.random(in: 0...1) < 0.5 ? mix(blueColor, purpleColor, 0.6) : mix(redColor, magentaColor, 0.6)
                 particles.append(Particle(
                     pos: p,

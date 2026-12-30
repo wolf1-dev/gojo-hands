@@ -118,15 +118,11 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private let handRequest: VNDetectHumanHandPoseRequest = {
         let request = VNDetectHumanHandPoseRequest()
         request.maximumHandCount = 2
-        if #available(iOS 17.0, *) {
-            request.prefersBackgroundProcessing = false
-        }
         return request
     }()
 
     private let faceRequest: VNDetectFaceRectanglesRequest = {
         let request = VNDetectFaceRectanglesRequest()
-        request.maximumFaceCount = 1
         return request
     }()
 
