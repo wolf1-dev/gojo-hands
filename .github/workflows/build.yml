@@ -16,6 +16,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Download HaMeR CoreML model
+        run: |
+          set -e
+          curl -L --retry 3 -o /tmp/fasthamer-assets.zip "https://github.com/VimalMollyn/fasterhamer/releases/download/assets-v2/fasthamer-assets-v2.zip"
+          rm -rf /tmp/fh && mkdir -p /tmp/fh && unzip -q /tmp/fasthamer-assets.zip -d /tmp/fh
+          mkdir -p GojoHands/Models
+          MODEL=$(find /tmp/fh -name "hamer_params.mlpackage" -type d | head -n 1)
+          echo "MODEL=$MODEL"
+          cp -R "$MODEL" GojoHands/Models/hamer_params.mlpackage
+          du -sh GojoHands/Models/hamer_params.mlpackage
+
       - name: Show Xcode version
         run: xcodebuild -version
 

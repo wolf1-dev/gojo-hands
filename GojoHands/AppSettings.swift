@@ -24,7 +24,6 @@ enum CameraResolution: String, CaseIterable, Identifiable {
         switch self {
         case .hd720: return "720p"
         case .hd1280: return "1080p"
-        case .fhd1920: return "1080p HQ"
         case .uhd3840: return "4K"
         }
     }
@@ -33,7 +32,6 @@ enum CameraResolution: String, CaseIterable, Identifiable {
         switch self {
         case .hd720: return .hd1280x720
         case .hd1280: return .hd1920x1080
-        case .fhd1920: return .hd4K3840x2160
         case .uhd3840: return .hd4K3840x2160
         }
     }
@@ -61,3 +59,4 @@ final class AppSettings: ObservableObject {
         resolution = r
     }
 }
+
