@@ -58,7 +58,8 @@ final class NeuralHandRefiner {
         var palmMid: (Float, Float, Float) = (0, 0.02, 0)
         for f in 0..<5 {
             let b = bases[f]
-            var p = add(mul(global, b))
+            var p = mul(global, b)
+            joints3D.append(p)
             // Базовые суставы: thumb CMC, index/middle/ring/pinky MCP.
             for j in 0..<3 {
                 let rOff = (f * 3 + j) * 9
@@ -119,7 +120,7 @@ final class NeuralHandRefiner {
     // MARK: - Crop
 
     private func makeCrop(pixelBuffer: CVPixelBuffer, pose: HandPose) -> MLMultiArray? {
-        let W = pixelBuffer.width, H = pixelBuffer.height
+        let W = CVPixelBufferGetWidth(pixelBuffer), H = CVPixelBufferGetHeight(pixelBuffer)
         // Квадрат вокруг кисти из точек Vision.
         var minX = pose.wrist.x, maxX = pose.wrist.x, minY = pose.wrist.y, maxY = pose.wrist.y
         for f in [pose.thumb, pose.index, pose.middle, pose.ring, pose.little] where f.valid {
