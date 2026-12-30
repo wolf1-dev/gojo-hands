@@ -28,6 +28,7 @@ private struct HandSlotMap {
     var palm: CGPoint
     var size: CGFloat
     var openness: CGFloat
+    var aim: CGVector = CGVector(dx: 0, dy: -1)
     var tips: [CGPoint]
     var straights: [CGFloat]
     var valid: [Bool]
@@ -106,8 +107,16 @@ private final class HandMapper {
                     valid.append(false)
                 }
             }
+            // Palm aim: from wrist/palm toward the middle fingertip (follows the pointing direction).
+            var aim = CGVector(dx: 0, dy: -1)
+            if valid.count > 2 && valid[2] && valid[1] {
+                let dx = tips[2].x - palm.x
+                let dy = tips[2].y - palm.y
+                let l = hypot(dx, dy)
+                if l > 0.004 { aim = CGVector(dx: dx / l, dy: dy / l) }
+            }
             result.append(HandSlotMap(slot: best, palm: palm, size: max(0.08, h.size), openness: h.openness,
-                                      tips: tips, straights: straights, valid: valid))
+                                      aim: aim, tips: tips, straights: straights, valid: valid))
             if result.count == 2 { break }
         }
 
@@ -627,6 +636,7 @@ final class IronManSimulator {
 
     private var unibeamCharge: Float = 0
     private var unibeamPos = CGPoint.zero
+    private var palmAim = [CGVector](repeating: CGVector(dx: 0, dy: -1), count: 2)
     private var unibeamCooldown: Float = 0
     private var beamTime: Float = 0
     private var beamOrigin = CGPoint.zero
@@ -674,20 +684,30 @@ final class IronManSimulator {
 
         var rawPalm = [CGPoint?](repeating: nil, count: 2)
         var rawOpen = [Bool](repeating: false, count: 2)
+        var rawAim = [CGVector](repeating: CGVector(dx: 0, dy: -1), count: 2)
         for h in mapped {
             rawPalm[h.slot] = h.palm
             rawOpen[h.slot] = h.openness > 0.30
+            rawAim[h.slot] = h.aim
         }
-        for s in 0..<2 { Self.stepPalm(&palms[s], raw: rawPalm[s], open: rawOpen[s], dt: dt) }
+        for s in 0..<2 {
+            Self.stepPalm(&palms[s], raw: rawPalm[s], open: rawOpen[s], dt: dt)
+            let kAim = CGFloat(1 - exp(-dt * 12))
+            palmAim[s].dx += (rawAim[s].dx - palmAim[s].dx) * kAim
+            palmAim[s].dy += (rawAim[s].dy - palmAim[s].dy) * kAim
+        }
 
         // Palm repulsors: an open palm with a strong forward thrust fires.
         for s in 0..<2 {
             let p = palms[s]
             guard p.active && p.openHold > 0.35 && p.strength > 0.4 else { continue }
             let speed = hypot(p.vel.dx, p.vel.dy)
-            if speed > 1.35 && p.cooldown <= 0 && beamTime <= 0 {
-                palms[s].cooldown = 0.42
-                let dir = CGVector(dx: p.vel.dx / speed, dy: p.vel.dy / speed)
+            if speed > 1.20 && p.cooldown <= 0 && beamTime <= 0 {
+                palms[s].cooldown = 0.38
+                // Direction follows where the palm/fingers point, swipe only pulls the trigger.
+                let ax = palmAim[s].dx, ay = palmAim[s].dy
+                let al = hypot(ax, ay)
+                let dir = al > 0.05 ? CGVector(dx: ax / al, dy: ay / al) : CGVector(dx: p.vel.dx / speed, dy: p.vel.dy / speed)
                 projectiles.append(Projectile(
                     pos: p.pos, vel: CGVector(dx: dir.dx * 2.9, dy: dir.dy * 2.9),
                     age: 0, life: 0.72, radius: 0.062, sparkAcc: 0, heavy: false

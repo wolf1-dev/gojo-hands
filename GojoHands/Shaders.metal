@@ -216,13 +216,21 @@ float3 elementOrb(float2 delta, float r, float3 col, float time, float phase, fl
     float t = time + phase;
 
     if (kind > 9.5) {
-        // Iron Man repulsor: concentric segmented rings + blinding core.
-        float ringA = ringBand(q, 0.95, 0.10);
-        float ringB = ringBand(q, 0.68, 0.08);
-        float seg = 0.55 + 0.45 * sin(ang * 10.0 + t * 2.2);
-        float spokes = pow(max(0.0, sin(ang * 18.0 + t)), 6.0) * smoothstep(0.2, 0.7, q) * smoothstep(1.25, 0.9, q);
-        float3 plate = col * (ringA * seg * 1.1 + ringB * 0.7 + spokes * 0.6 + body * 0.55);
-        c += plate + mix(col, float3(1.0), 0.75) * core * (2.2 + charge * 1.6);
+        // Iron Man repulsor: layered machinery plates, segmented rings, rotating petals, blinding white-hot core.
+        float ringA = ringBand(q, 1.00, 0.085);
+        float ringB = ringBand(q, 0.74, 0.06);
+        float ringC = ringBand(q, 0.46, 0.05);
+        float segA = 0.55 + 0.45 * sin(ang * 8.0 + t * 1.8);
+        float segB = 0.55 + 0.45 * sin(ang * 12.0 - t * 2.6 + 1.3);
+        float petals = 0.5 + 0.5 * sin(ang * 16.0 + t * 3.0);
+        float spokes = pow(max(0.0, sin(ang * 16.0 + t * 0.8)), 8.0)
+                     * smoothstep(0.30, 0.55, q) * smoothstep(1.08, 0.82, q);
+        float hot = exp(-q * q * 22.0);
+        float bloom = 0.20 / (1.0 + q * q * 0.10);
+        float3 plate = col * (ringA * segA * 1.35 + ringB * segB * 0.85 + ringC * 0.65
+                             + spokes * 0.95 + petals * body * 0.30 + body * 0.45);
+        float3 white = mix(col, float3(1.0), 0.82);
+        c = plate + col * bloom * (0.55 + 0.9 * charge) + white * (core * (2.6 + 1.8 * charge) + hot * 2.0);
         return c;
     } else if (kind > 8.5) {
         // Lightning: flickering jagged filaments radiating from the tip.
