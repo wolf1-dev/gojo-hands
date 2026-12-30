@@ -41,6 +41,7 @@ final class EffectsSimulator {
         var palmVel: CGVector = .zero
         var size: CGFloat = 0.18
         var openness: Float = 0
+        var aim: CGVector = CGVector(dx: 0, dy: -1)
     }
 
     private struct Ring {
@@ -148,9 +149,9 @@ final class EffectsSimulator {
     private let whiteColor = SIMD3<Float>(0.96, 0.92, 1.0)
 
     // Tuning constants (height units / seconds).
-    private let mergeDistance: CGFloat = 0.19
-    private let mergeBreakDistance: CGFloat = 0.27
-    private let mergeDuration: Float = 0.22
+    private let mergeDistance: CGFloat = 0.085
+    private let mergeBreakDistance: CGFloat = 0.16
+    private let mergeDuration: Float = 0.85
     private let chargeDuration: Float = 1.9
     private let throwSpeedThreshold: CGFloat = 1.10
     private let flightMaxTime: Float = 0.52
@@ -251,6 +252,11 @@ final class EffectsSimulator {
                 handSlots[best].palm = palm
                 handSlots[best].seenAgo = 0
                 handSlots[best].size = h.size
+                let rawAim = CGVector(dx: iTip.x - iPip.x, dy: iTip.y - iPip.y)
+                let aimLen = hypot(rawAim.dx, rawAim.dy)
+                if aimLen > 0.004 {
+                    handSlots[best].aim = CGVector(dx: rawAim.dx / aimLen, dy: rawAim.dy / aimLen)
+                }
                 let ok = CGFloat(1 - exp(-dt * 12))
                 handSlots[best].openness += Float(h.openness - CGFloat(handSlots[best].openness)) * Float(ok)
 
@@ -773,20 +779,12 @@ final class EffectsSimulator {
                             hypot(handSlots[purpleRedSlot].palmVel.dx, handSlots[purpleRedSlot].palmVel.dy))
         let effectiveSpeed = max(speed, palmSpeed * 0.85)
         if phaseTime > 0.14 && purpleCharge > 0.05 && effectiveSpeed > throwSpeedThreshold {
-            var dir = speed >= palmSpeed * 0.85
-                ? CGVector(dx: purpleVel.dx, dy: purpleVel.dy)
-                : handSlots[purpleBlueSlot].palmVel
-            if speed >= palmSpeed * 0.85 && speed > 0.001 {
-                dir = CGVector(dx: purpleVel.dx / speed, dy: purpleVel.dy / speed)
-            } else {
-                let ps = hypot(dir.dx, dir.dy)
-                if ps > 0.001 {
-                    dir = CGVector(dx: dir.dx / ps, dy: dir.dy / ps)
-                } else {
-                    dir = CGVector(dx: 0, dy: -1)
-                }
-            }
-            launchProjectile(direction: dir, speed: effectiveSpeed, asp: asp)
+            // Aim along the straightened finger (PIP -> TIP), not along the hand swipe.
+            let aimHand = blue[purpleBlueSlot].strength >= red[purpleRedSlot].strength ? purpleBlueSlot : purpleRedSlot
+            var dir = handSlots[aimHand].aim
+            let dl = hypot(dir.dx, dir.dy)
+            if dl < 0.01 { dir = CGVector(dx: 0, dy: -1) } else { dir = CGVector(dx: dir.dx / dl, dy: dir.dy / dl) }
+            launchProjectile(direction: dir, speed: max(effectiveSpeed, 1.6), asp: asp)
         }
     }
 

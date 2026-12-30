@@ -1,4 +1,5 @@
-import AVFoundation
+﻿import AVFoundation
+import Combine
 import Vision
 import UIKit
 import Combine
@@ -114,6 +115,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var input: AVCaptureDeviceInput?
     private var started = false
     private var configured = false
+    private var bag = Set<AnyCancellable>()
 
     private let handRequest: VNDetectHumanHandPoseRequest = {
         let request = VNDetectHumanHandPoseRequest()
@@ -121,10 +123,46 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         return request
     }()
 
+    private let refiner = NeuralHandRefiner()
+
     private let faceRequest: VNDetectFaceRectanglesRequest = {
         let request = VNDetectFaceRectanglesRequest()
         return request
     }()
+
+    func bindSettings() {
+        AppSettings.shared.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self?.applySettings() }
+            }
+            .store(in: &bag)
+    }
+
+    private func applySettings() {
+        let wantPreset = AppSettings.shared.resolution.preset
+        let wantFPS = Double(AppSettings.shared.fps.rawValue)
+        sessionQueue.async { [weak self] in
+            guard let self = self, self.configured else { return }
+            self.session.beginConfiguration()
+            if self.session.canSetSessionPreset(wantPreset) {
+                self.session.sessionPreset = wantPreset
+            }
+            if let dev = self.input?.device {
+                do {
+                    try dev.lockForConfiguration()
+                    if let range = dev.activeFormat.videoSupportedFrameRateRanges.first(where: { $0.maxFrameRate >= wantFPS - 0.5 }) {
+                        let d = CMTime(value: 1, timescale: CMTimeScale(wantFPS))
+                        dev.activeVideoMinFrameDuration = d
+                        dev.activeVideoMaxFrameDuration = d
+                        _ = range
+                    }
+                    dev.unlockForConfiguration()
+                } catch {}
+            }
+            self.session.commitConfiguration()
+        }
+    }
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -141,6 +179,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         self.permissionDenied = false
                         if !self.started {
                             self.started = true
+                            self.bindSettings()
                             self.configureAndRun()
                         }
                     } else {
@@ -158,7 +197,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.session.beginConfiguration()
-            self.session.sessionPreset = .hd1280x720
+            self.session.sessionPreset = AppSettings.shared.resolution.preset
 
             let device = Self.device(for: pos, lens: self.lens)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
@@ -188,13 +227,15 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
     /// Try to run the camera at 60 fps for smoother hand tracking (when the format supports it).
     private func configureFrameRate(_ device: AVCaptureDevice) {
-        let supports60 = device.activeFormat.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 55 }
-        guard supports60 else { return }
+        let target = Double(AppSettings.shared.fps.rawValue)
         do {
             try device.lockForConfiguration()
-            let duration = CMTime(value: 1, timescale: 60)
-            device.activeVideoMinFrameDuration = duration
-            device.activeVideoMaxFrameDuration = duration
+            let supports = device.activeFormat.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= target - 0.5 }
+            if supports {
+                let duration = CMTime(value: 1, timescale: CMTimeScale(target))
+                device.activeVideoMinFrameDuration = duration
+                device.activeVideoMaxFrameDuration = duration
+            }
             device.unlockForConfiguration()
         } catch {
             // keep default frame rate
@@ -351,6 +392,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 }
                 pose.valid = true
                 pose.openness = Self.openness(observation)
+                if AppSettings.shared.detector == .neural, let refined = self.refiner.refine(pixelBuffer: pixelBuffer, pose: pose) {
+                    pose = refined
+                }
                 hands.append(pose)
             }
         }

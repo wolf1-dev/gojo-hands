@@ -6,6 +6,8 @@ struct ContentView: View {
     @StateObject private var camera = CameraController()
     @State private var hint: String = "Покажи указательный и средний пальцы"
     @State private var mode: EffectMode = .gojo
+    @ObservedObject private var settings = AppSettings.shared
+    @State private var showSettings = false
 
     var body: some View {
         ZStack {
@@ -31,6 +33,11 @@ struct ContentView: View {
         .onChange(of: mode) { newValue in
             camera.store.setMode(newValue.rawValue)
         }
+        .sheet(isPresented: $showSettings) {
+            SettingsPanel(settings: settings)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var controls: some View {
@@ -51,6 +58,17 @@ struct ContentView: View {
                     .accessibilityLabel("Широкий угол")
                 }
                 Spacer()
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 48, height: 48)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
                 Button {
                     camera.switchCamera()
                 } label: {
@@ -136,9 +154,53 @@ struct ContentView: View {
     }
 }
 
+struct SettingsPanel: View {
+    @ObservedObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Детектор рук") {
+                    Picker("Режим", selection: $settings.detector) {
+                        Text("Vision (обычный)").tag(HandDetectorKind.vision)
+                        Text("Нейро CoreML").tag(HandDetectorKind.neural)
+                    }
+                    .pickerStyle(.segmented)
+                    Text(settings.detector == .neural ? "Нейросеть-рефайнер (эксперимент): уточняет 21 точку по кадру." : "Стандартный Vision-детектор.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Section("Частота кадров") {
+                    Picker("FPS", selection: $settings.fps) {
+                        ForEach(CameraFPS.allCases) { Text("\($0.rawValue)").tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("Качество камеры") {
+                    Picker("Разрешение", selection: $settings.resolution) {
+                        ForEach(CameraResolution.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text("Если формат недоступен на устройстве, камера выберет ближайший.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("Настройки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 struct MetalCameraView: UIViewRepresentable {
     let controller: CameraController
     let statusSink: (String) -> Void
+    @ObservedObject private var settings = AppSettings.shared
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -160,7 +222,10 @@ struct MetalCameraView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: MTKView, context: Context) {}
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        let fps = settings.fps.rawValue
+        if uiView.preferredFramesPerSecond != fps { uiView.preferredFramesPerSecond = fps }
+    }
 
     final class Coordinator {
         var renderer: Renderer?
