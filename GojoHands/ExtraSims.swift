@@ -48,7 +48,7 @@ func planShot(from start: CGPoint, dir rawDir: CGVector, away: CGFloat, asp: CGF
     let target = CGPoint(x: start.x + dir.dx * dist, y: start.y + dir.dy * dist)
     let dur = Float(dist / max(speed, 0.45))
     // Into-scene shots also complete faster (perspective: object gets away quickly).
-    let depthBoost = 1 - 0.35 * smooth
+    let depthBoost: Float = 1 - 0.35 * Float(smooth)
     return ShotPlan(start: start, target: target, duration: max(0.10, dur * depthBoost), depth: a)
 }
 
@@ -615,7 +615,7 @@ final class AvatarSimulator {
             let fdx = p.target.x - p.start.x, fdy = p.target.y - p.start.y
             let fl = max(hypot(fdx, fdy), 0.001)
             for k in 1...5 {
-                let back = CGFloat(k) * 0.026 * depthScale
+                let back = CGFloat(k) * 0.026 * CGFloat(depthScale)
                 let tp = CGPoint(x: p.pos.x - fdx / fl * back, y: p.pos.y - fdy / fl * back)
                 let f = Float(k) / 5.0
                 let col = p.colors[Int((p.seed * 7 + Float(k)).truncatingRemainder(dividingBy: Float(p.colors.count)))]
