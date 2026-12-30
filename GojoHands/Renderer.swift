@@ -10,7 +10,8 @@ import UIKit
 struct Uniforms {
     var resTime: SIMD4<Float> // x: drawable width, y: drawable height, z: time, w: camera texture aspect
     var misc: SIMD4<Float>    // x: mirrored (0/1), y: camera valid (0/1), z: orb count, w: purple glow
-    var flash: SIMD4<Float>   // x: flash, y: shake, z: reserved, w: domain expansion amount
+    var flash: SIMD4<Float>   // x: flash, y: shake, z: mode (0 Gojo, 1 Avatar, 2 Iron Man), w: domain expansion amount
+    var face: SIMD4<Float>    // x, y: face centre (top-left UV), z, w: face size; w == 0 when invalid
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -21,6 +22,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var textureCache: CVMetalTextureCache?
     private let store: FrameStore
     private let sim = EffectsSimulator()
+    private let avatarSim = AvatarSimulator()
+    private let ironManSim = IronManSimulator()
     private let statusSink: (String) -> Void
 
     private var lastTime: CFTimeInterval = 0
@@ -112,15 +115,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
-        // Simulate.
-        let frame = sim.update(
-            hands: snap.hands,
-            imageAspect: snap.imageAspect,
-            screenAspect: CGFloat(screenAspect),
-            mirrored: snap.mirrored,
-            time: time,
-            dt: Float(dt)
-        )
+        // Simulate (mode is chosen in the UI and stored in FrameStore).
+        let frame: SimFrame
+        switch snap.mode {
+        case EffectMode.avatar.rawValue:
+            frame = avatarSim.update(
+                hands: snap.hands, imageAspect: snap.imageAspect, screenAspect: CGFloat(screenAspect),
+                mirrored: snap.mirrored, time: time, dt: Float(dt)
+            )
+        case EffectMode.ironMan.rawValue:
+            frame = ironManSim.update(
+                hands: snap.hands, imageAspect: snap.imageAspect, screenAspect: CGFloat(screenAspect),
+                mirrored: snap.mirrored, time: time, dt: Float(dt)
+            )
+        default:
+            frame = sim.update(
+                hands: snap.hands,
+                imageAspect: snap.imageAspect,
+                screenAspect: CGFloat(screenAspect),
+                mirrored: snap.mirrored,
+                time: time,
+                dt: Float(dt)
+            )
+        }
 
         // Hint text (throttled).
         if frame.status != lastStatus && now - lastStatusTime > 0.09 {
@@ -139,10 +156,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         // Uniforms.
+        let f = snap.face
+        let faceVec: SIMD4<Float>
+        if f.valid && f.size.width > 0.02 && f.size.height > 0.02 {
+            let faceX = snap.mirrored ? 1 - f.center.x : f.center.x
+            faceVec = SIMD4<Float>(Float(faceX), Float(f.center.y), Float(f.size.width), Float(f.size.height))
+        } else {
+            faceVec = SIMD4<Float>(0, 0, 0, 0)
+        }
         var uniforms = Uniforms(
             resTime: SIMD4<Float>(drawableW, drawableH, time, camAspect),
             misc: SIMD4<Float>(snap.mirrored ? 1 : 0, camValid, Float(frame.orbs.count), frame.purpleGlow),
-            flash: SIMD4<Float>(frame.flash, frame.shake, 0, frame.domain)
+            flash: SIMD4<Float>(frame.flash, frame.shake, Float(snap.mode), frame.domain),
+            face: faceVec
         )
 
         var orbs = frame.orbs

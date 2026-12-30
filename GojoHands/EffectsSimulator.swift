@@ -81,7 +81,14 @@ final class EffectsSimulator {
         var mMcp: CGPoint
         var iStraight: CGFloat
         var mStraight: CGFloat
+        var iValid: Bool
+        var mValid: Bool
         var openness: CGFloat
+        /// 5 fingertips in order thumb, index, middle, ring, little (screen space).
+        var tips: [CGPoint]
+        /// 5 straightness values (0 curled .. 1 straight).
+        var straights: [CGFloat]
+        var fingerValid: [Bool]
     }
 
     private enum Phase {
@@ -179,7 +186,9 @@ final class EffectsSimulator {
         let mapped: [MappedHand] = {
             var result: [MappedHand] = []
             var used = [Bool](repeating: false, count: 2)
-            for h in hands where h.valid && h.index.valid && h.middle.valid {
+            for h in hands where h.valid {
+                let allFingers = [h.thumb, h.index, h.middle, h.ring, h.little]
+                guard allFingers.contains(where: { $0.valid }) else { continue }
                 let palm = map(h.palm)
                 var best = -1
                 var bestD: CGFloat = 0.55
@@ -205,15 +214,30 @@ final class EffectsSimulator {
                 if best < 0 { continue }
                 used[best] = true
 
-                let iTip = map(h.index.tip), iPip = map(h.index.pip), iMcp = map(h.index.mcp)
-                let mTip = map(h.middle.tip), mPip = map(h.middle.pip), mMcp = map(h.middle.mcp)
-
-                // Straightness of each finger: 1.0 = fully straight, ~0.4 = curled into a fist.
-                // Much more stable than tip/mcp ratio and keeps working when fingers are pressed together.
                 func straight(_ tip: CGPoint, _ pip: CGPoint, _ mcp: CGPoint) -> CGFloat {
                     let chain = hypot(pip.x - mcp.x, pip.y - mcp.y) + hypot(tip.x - pip.x, tip.y - pip.y)
                     return hypot(tip.x - mcp.x, tip.y - mcp.y) / max(chain, 0.0001)
                 }
+
+                var tips: [CGPoint] = []
+                var straights: [CGFloat] = []
+                var valids: [Bool] = []
+                for f in allFingers {
+                    if f.valid {
+                        let t = map(f.tip), p = map(f.pip), m = map(f.mcp)
+                        tips.append(t)
+                        straights.append(straight(t, p, m))
+                        valids.append(true)
+                    } else {
+                        tips.append(palm)
+                        straights.append(0)
+                        valids.append(false)
+                    }
+                }
+                let iTip = tips[1], iPip = map(h.index.pip), iMcp = map(h.index.mcp)
+                let mTip = tips[2], mPip = map(h.middle.pip), mMcp = map(h.middle.mcp)
+                let iStraight = straights[1]
+                let mStraight = straights[2]
 
                 // Palm displacement -> palm velocity (used as a fallback throw signal).
                 let prev = handSlots[best].lastPalm
@@ -234,9 +258,14 @@ final class EffectsSimulator {
                     slot: best, palm: palm, size: h.size,
                     iTip: iTip, iPip: iPip, iMcp: iMcp,
                     mTip: mTip, mPip: mPip, mMcp: mMcp,
-                    iStraight: straight(iTip, iPip, iMcp),
-                    mStraight: straight(mTip, mPip, mMcp),
-                    openness: h.openness
+                    iStraight: iStraight,
+                    mStraight: mStraight,
+                    iValid: valids[1],
+                    mValid: valids[2],
+                    openness: h.openness,
+                    tips: tips,
+                    straights: straights,
+                    fingerValid: valids
                 ))
                 if result.count == 2 { break }
             }
@@ -256,8 +285,8 @@ final class EffectsSimulator {
         for h in mapped {
             let onT: CGFloat = 0.80
             let offT: CGFloat = 0.68
-            let iOn = h.iStraight > (blue[h.slot].active ? offT : onT)
-            let mOn = h.mStraight > (red[h.slot].active ? offT : onT)
+            let iOn = h.iValid && h.iStraight > (blue[h.slot].active ? offT : onT)
+            let mOn = h.mValid && h.mStraight > (red[h.slot].active ? offT : onT)
             if iOn { rawIndex[h.slot] = h.iTip }
             if mOn { rawMiddle[h.slot] = h.mTip }
         }

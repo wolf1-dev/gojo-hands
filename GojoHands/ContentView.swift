@@ -5,6 +5,7 @@ import MetalKit
 struct ContentView: View {
     @StateObject private var camera = CameraController()
     @State private var hint: String = "Покажи указательный и средний пальцы"
+    @State private var mode: EffectMode = .gojo
 
     var body: some View {
         ZStack {
@@ -24,13 +25,31 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            camera.store.setMode(mode.rawValue)
             camera.start()
+        }
+        .onChange(of: mode) { newValue in
+            camera.store.setMode(newValue.rawValue)
         }
     }
 
     private var controls: some View {
-        VStack {
-            HStack {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                if camera.position == .back {
+                    Button {
+                        camera.switchLens()
+                    } label: {
+                        Text(camera.lens == .ultraWide ? "0.5×" : "1×")
+                            .font(.system(size: 16, weight: .bold, design: .rounded))
+                            .foregroundColor(camera.lens == .ultraWide ? .yellow : .white)
+                            .frame(width: 48, height: 48)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Широкий угол")
+                }
                 Spacer()
                 Button {
                     camera.switchCamera()
@@ -48,6 +67,12 @@ struct ContentView: View {
             .padding(.horizontal, 18)
             .padding(.top, 6)
 
+            HStack(spacing: 8) {
+                modeButton(.gojo, title: "Годжо")
+                modeButton(.avatar, title: "Аватар")
+                modeButton(.ironMan, title: "Iron Man")
+            }
+
             Spacer()
 
             Text(hint)
@@ -62,6 +87,20 @@ struct ContentView: View {
                 .padding(.bottom, 26)
                 .animation(.easeInOut(duration: 0.2), value: hint)
         }
+    }
+
+    private func modeButton(_ value: EffectMode, title: String) -> some View {
+        Button {
+            mode = value
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .foregroundColor(mode == value ? .black : .white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(mode == value ? Color.white : Color.white.opacity(0.16), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var permissionView: some View {

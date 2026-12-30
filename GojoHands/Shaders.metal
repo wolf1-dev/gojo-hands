@@ -5,7 +5,8 @@ using namespace metal;
 struct Uniforms {
     float4 resTime; // x: width, y: height, z: time, w: camera texture aspect
     float4 misc;    // x: mirrored, y: camera valid, z: orb count, w: purple glow
-    float4 flash;   // x: flash, y: shake, z/w: reserved
+    float4 flash;   // x: flash, y: shake, z: mode (0 Gojo, 1 Avatar, 2 Iron Man), w: domain expansion
+    float4 face;    // x, y: face centre (uv), z, w: face size (normalized, w == 0 when invalid)
 };
 
 // Must match `OrbGPU` in EffectsSimulator.swift.
@@ -175,6 +176,117 @@ float3 spark(float2 delta, float r, float3 col, float time, float phase) {
     return (col * glow * 1.15 + mix(col, float3(1.0), 0.65) * core * 1.7) * tw;
 }
 
+float3 elementOrb(float2 delta, float r, float3 col, float time, float phase, float kind, float charge) {
+    float2 p = delta / max(r, 0.001);
+    float q = length(p);
+    if (q > 6.5) { return float3(0.0); }
+    float ang = atan2(delta.y, delta.x);
+    float body = smoothstep(1.05, 0.5, q);
+    float core = exp(-q * q * 9.5);
+    float rim = ringBand(q, 0.95, 0.075);
+    float halo = 0.11 / (1.0 + q * q * 0.16);
+    float3 c = col * (halo * 0.7 + rim * 0.9);
+    float t = time + phase;
+
+    if (kind > 9.5) {
+        // Iron Man repulsor: concentric segmented rings + blinding core.
+        float ringA = ringBand(q, 0.95, 0.10);
+        float ringB = ringBand(q, 0.68, 0.08);
+        float seg = 0.55 + 0.45 * sin(ang * 10.0 + t * 2.2);
+        float spokes = pow(max(0.0, sin(ang * 18.0 + t)), 6.0) * smoothstep(0.2, 0.7, q) * smoothstep(1.25, 0.9, q);
+        float3 plate = col * (ringA * seg * 1.1 + ringB * 0.7 + spokes * 0.6 + body * 0.55);
+        c += plate + mix(col, float3(1.0), 0.75) * core * (2.2 + charge * 1.6);
+        return c;
+    } else if (kind > 8.5) {
+        // Lightning: flickering jagged filaments radiating from the tip.
+        float j = fbm(float2(ang * 4.0 + t * 3.0, t * 2.0));
+        float bolts = pow(max(0.0, sin(ang * 9.0 + j * 11.0 + t * 13.0)), 18.0);
+        float jag = pow(max(0.0, sin(ang * 23.0 - j * 17.0 + t * 7.0)), 14.0);
+        float band = smoothstep(0.15, 0.4, q) * smoothstep(2.6, 0.9, q);
+        c += col * (body * 0.8 + 0.35 * halo) + mix(col, float3(1.0), 0.7) * (bolts + jag * 0.7) * band * 1.7;
+        c += float3(1.0, 0.98, 0.9) * core * 2.6;
+        return c;
+    } else if (kind > 7.5) {
+        // Earth: solid faceted rock sphere with glowing cracks.
+        float cells = floor(atan2(p.y, p.x) * 4.0 / 3.14159) + floor(q * 3.0);
+        float facet = hash21(float2(cells, phase * 5.0));
+        float cracks = pow(max(0.0, sin(ang * 6.0 + q * 9.0 + facet * 6.0)), 12.0);
+        c += mix(col, float3(0.25, 0.16, 0.06), 0.45) * body * (0.7 + 0.5 * facet);
+        c += mix(col, float3(1.0, 0.9, 0.4), 0.6) * cracks * body * 1.6;
+        c += float3(1.0, 0.95, 0.75) * core * 1.4;
+        return c;
+    } else if (kind > 6.5) {
+        // Air: spiralling white-teal rings.
+        float sw = ang + q * 2.4 - t * 6.0 + fbm(p * 2.0 + t) * 3.0;
+        float swirl = pow(0.5 + 0.5 * sin(sw * 3.0), 3.0);
+        float fine = pow(0.5 + 0.5 * sin(sw * 7.0 + q * 6.0), 2.0);
+        c += (col * 0.8 + float3(0.45)) * body * (0.35 + swirl * 0.95 + fine * 0.35);
+        c += col * rim * 1.0 + float3(0.95, 1.0, 1.0) * core * 1.8;
+        return c;
+    } else if (kind > 5.5) {
+        // Water: flowing bands, specular glints and droplets.
+        float flow = 0.5 + 0.5 * sin(ang * 4.0 + q * 7.0 - t * 5.0 + fbm(p * 1.8 + float2(t * 0.7, 0.0)) * 5.0);
+        float caust = pow(flow, 3.0);
+        float glint = pow(max(0.0, 0.5 + 0.5 * sin(ang * 11.0 + q * 5.0 + t * 3.0)), 10.0) * body;
+        c += col * body * (0.55 + caust * 1.1) + mix(col, float3(1.0), 0.7) * glint * 1.5;
+        c += float3(0.85, 0.97, 1.0) * core * 2.0;
+        return c;
+    } else {
+        // Fire: turbulent flames licking upward.
+        float n = fbm(p * 1.6 + float2(0.0, -t * 2.3));
+        float n2 = fbm(p * 3.0 + float2(n * 2.0, -t * 3.1));
+        float tongues = pow(max(0.0, n * 1.5 + 0.25 * sin(ang * 5.0 + t * 7.0) - 0.32), 2.2);
+        float3 flameCol = mix(col, float3(1.0, 0.86, 0.3), clamp(n2 * 1.4, 0.0, 1.0));
+        c += flameCol * (body * 0.8 + tongues * smoothstep(2.4, 0.6, q) * 2.1);
+        c += float3(1.0, 0.96, 0.8) * core * (2.2 + charge);
+        return c;
+    }
+}
+
+float3 elementHelmet(float2 uv, float aspect, float4 face, float time) {
+    if (face.w < 0.02) { return float3(0.0); }
+    float2 p = uv - face.xy;
+    // Face-local space: x across the face, y down.
+    float2 q = p / float2(face.z * 0.78, face.w * 0.92);
+    float r = length(q * float2(1.0, 0.94));
+    // Slight chin taper.
+    float mask = smoothstep(1.05, 0.92, r);
+    if (mask <= 0.001) { return float3(0.0); }
+
+    float3 red = float3(0.95, 0.13, 0.08);
+    float3 gold = float3(1.0, 0.72, 0.22);
+    float3 metal = float3(0.32, 0.035, 0.025);
+
+    // Radial panels.
+    float ang = atan2(q.y, q.x);
+    float seam = smoothstep(0.03, 0.0, abs(abs(q.x) - 0.02)) * 0.6;
+    float brow = smoothstep(0.06, 0.0, abs(q.y + 0.30 - 0.10 * abs(q.x))) * 0.5;
+    float cheek = smoothstep(0.03, 0.0, abs(abs(q.x) - 0.62)) * smoothstep(0.7, 0.2, abs(q.y + 0.15)) * 0.5;
+    float jaw = smoothstep(0.04, 0.0, abs(q.y - 0.52 - 0.18 * abs(q.x))) * 0.5;
+
+    float3 body = mix(metal, red, smoothstep(0.35, 0.95, r) * 0.85);
+    body = mix(body, red * 1.35, smoothstep(0.5, 0.0, abs(q.y)) * 0.35);
+    float sheen = pow(max(0.0, sin(ang * 2.0 + 0.6 + time * 0.25)), 3.0) * 0.25 * r;
+    body += gold * (seam + brow + cheek + jaw) * 0.9;
+    body += float3(1.0, 0.8, 0.7) * sheen;
+
+    // Eye slits: narrow glowing lenses, slightly angled.
+    float eyeY = -0.10 + 0.11 * abs(q.x);
+    float eye = exp(-pow((q.y - eyeY) / 0.055, 2.0)) * smoothstep(0.20, 0.30, abs(q.x)) * smoothstep(0.64, 0.48, abs(q.x));
+    body = mix(body, float3(0.85, 0.97, 1.0), eye);
+    float eyeGlow = exp(-pow((q.y - eyeY) / 0.11, 2.0)) * smoothstep(0.14, 0.30, abs(q.x)) * smoothstep(0.74, 0.5, abs(q.x));
+    body += float3(0.25, 0.75, 1.0) * eyeGlow * 0.75;
+
+    // Mouth grill.
+    float mouth = smoothstep(0.34, 0.26, abs(q.x)) * smoothstep(0.05, 0.0, abs(q.y - 0.46));
+    body = mix(body, float3(0.06, 0.05, 0.06), mouth * 0.75);
+    body += gold * smoothstep(0.03, 0.0, abs(abs(q.y - 0.46) - 0.06)) * smoothstep(0.40, 0.25, abs(q.x)) * 0.45;
+
+    // Rim light on the mask edge.
+    body += gold * smoothstep(0.94, 1.0, r) * smoothstep(1.08, 1.0, r) * 0.8;
+    return body * mask;
+}
+
 float3 domainOverlay(float2 uv, float aspect, float time) {
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
     float r = length(p);
@@ -285,7 +397,17 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
         // Vignette.
         float vig = smoothstep(0.42, 0.98, length(vq) * 1.28);
         cam *= 1.0 - 0.40 * vig;
+
+        // Iron Man helmet drawn over the tracked face.
+        if (u.flash.z > 1.5 && u.flash.z < 2.5) {
+            float3 helmet = elementHelmet(uv, screenAspect, u.face, time);
+            float hm = smoothstep(0.001, 0.05, dot(helmet, float3(0.33)));
+            cam = mix(cam, helmet * 1.05, hm * 0.92);
+            cam += helmet * hm * 0.25;
+        }
     }
+
+    int mode = int(u.flash.z + 0.5);
 
     // 2. Additive energy effects.
     float3 fx = float3(0.0);
@@ -302,8 +424,10 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
             fx += energyOrb(delta, radius, col, time, phase, kind, o.params.z, o.params.w) * intensity;
         } else if (kind < 3.5) {
             fx += shockRing(delta, radius, o.params.z, col, intensity);
-        } else {
+        } else if (kind < 4.5) {
             fx += spark(delta, radius, col, time, phase) * intensity;
+        } else {
+            fx += elementOrb(delta, radius, col, time, phase, kind, o.params.z) * intensity;
         }
     }
 
@@ -316,13 +440,24 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
 
     float3 col = cam + fx;
 
+    // Avatar mode: richer, slightly warmer colour.
+    if (mode == 1) {
+        col = pow(max(col, float3(0.0)), float3(0.94));
+        col *= float3(1.04, 1.0, 0.97);
+    }
+    // Iron Man mode: cooler, teal-tinted shadows.
+    if (mode == 2) {
+        col *= float3(0.94, 1.0, 1.06);
+    }
+
     // 4. Filmic-ish tonemap + saturation.
     col = 1.0 - exp(-col * 1.20);
     float l2 = dot(col, float3(0.299, 0.587, 0.114));
-    col = mix(float3(l2), col, 1.08);
+    col = mix(float3(l2), col, mode == 1 ? 1.16 : 1.08);
 
-    // Impact flash toward white-violet.
-    col = mix(col, float3(0.93, 0.86, 1.0), u.flash.x * 0.80);
+    // Impact flash: violet for Gojo, warm white for Avatar, cyan for Iron Man.
+    float3 flashCol = mode == 0 ? float3(0.93, 0.86, 1.0) : (mode == 1 ? float3(1.0, 0.94, 0.82) : float3(0.72, 0.93, 1.0));
+    col = mix(col, flashCol, u.flash.x * 0.80);
 
     // Soft vignette + very light film grain.
     float edge = 1.0 - 0.16 * smoothstep(0.55, 1.05, length(vq) * 1.25);

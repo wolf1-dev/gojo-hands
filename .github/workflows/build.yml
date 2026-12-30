@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -70,5 +70,5 @@ jobs:
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           gh release create latest GojoHands.ipa \
             --title "Hollow Purple — последняя сборка" \
-            --notes "Не подписанный IPA. Установка через AltStore (AltStore сам подпишет твоим Apple ID)." \
+            --notes "Не подписанный IPA (Gojo + Avatar + Iron Man, камера 0.5x). Установка через Sideloadly/AltStore." \
             --latest

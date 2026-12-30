@@ -16,8 +16,11 @@ struct FingerPose {
 
 /// Hand landmarks in image-normalized coordinates (top-left origin, not mirrored).
 struct HandPose {
+    var thumb = FingerPose()
     var index = FingerPose()
     var middle = FingerPose()
+    var ring = FingerPose()
+    var little = FingerPose()
     var wrist: CGPoint = .zero
     var palm: CGPoint = .zero
     /// Approximate hand size (wrist -> middle MCP distance) in normalized units.
@@ -27,26 +30,49 @@ struct HandPose {
     var valid: Bool = false
 }
 
+/// Detected face bounding box in image-normalized coordinates (top-left origin).
+struct FacePose {
+    var center: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    var size: CGSize = .zero
+    var valid: Bool = false
+}
+
+enum CameraLens: Int {
+    case wide = 0
+    case ultraWide = 1
+}
+
+enum EffectMode: Int {
+    case gojo = 0
+    case avatar = 1
+    case ironMan = 2
+}
+
 /// Thread-safe storage for the newest camera frame + detected hands.
 final class FrameStore {
     private let lock = OSAllocatedUnfairLock()
     private var buffer: CVPixelBuffer?
     private var imageAspect: CGFloat = 9.0 / 16.0
     private var hands: [HandPose] = []
+    private var face = FacePose()
     private var mirrored: Bool = false
+    private var modeRaw: Int = 0
 
     struct Snapshot {
         var buffer: CVPixelBuffer?
         var imageAspect: CGFloat
         var hands: [HandPose]
+        var face: FacePose
         var mirrored: Bool
+        var mode: Int
     }
 
-    func update(buffer newBuffer: CVPixelBuffer?, imageAspect newAspect: CGFloat, hands newHands: [HandPose]) {
+    func update(buffer newBuffer: CVPixelBuffer?, imageAspect newAspect: CGFloat, hands newHands: [HandPose], face newFace: FacePose) {
         lock.lock()
         buffer = newBuffer
         imageAspect = newAspect
         hands = newHands
+        face = newFace
         lock.unlock()
     }
 
@@ -56,9 +82,15 @@ final class FrameStore {
         lock.unlock()
     }
 
+    func setMode(_ raw: Int) {
+        lock.lock()
+        modeRaw = raw
+        lock.unlock()
+    }
+
     func snapshot() -> Snapshot {
         lock.lock()
-        let snap = Snapshot(buffer: buffer, imageAspect: imageAspect, hands: hands, mirrored: mirrored)
+        let snap = Snapshot(buffer: buffer, imageAspect: imageAspect, hands: hands, face: face, mirrored: mirrored, mode: modeRaw)
         lock.unlock()
         return snap
     }
@@ -73,6 +105,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     let store = FrameStore()
 
     @Published var position: AVCaptureDevice.Position = .back
+    @Published var lens: CameraLens = .wide
     @Published var permissionDenied: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "gojo.session")
@@ -88,6 +121,12 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if #available(iOS 17.0, *) {
             request.prefersBackgroundProcessing = false
         }
+        return request
+    }()
+
+    private let faceRequest: VNDetectFaceRectanglesRequest = {
+        let request = VNDetectFaceRectanglesRequest()
+        request.maximumFaceCount = 1
         return request
     }()
 
@@ -125,7 +164,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             self.session.beginConfiguration()
             self.session.sessionPreset = .hd1280x720
 
-            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos)
+            let device = Self.device(for: pos, lens: self.lens)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
             if let device = device, let newInput = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
@@ -177,6 +216,15 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    private static func device(for position: AVCaptureDevice.Position, lens: CameraLens) -> AVCaptureDevice? {
+        if lens == .ultraWide && position == .back {
+            if let d = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) {
+                return d
+            }
+        }
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+    }
+
     func switchCamera() {
         let newPos: AVCaptureDevice.Position = (position == .back) ? .front : .back
         sessionQueue.async { [weak self] in
@@ -185,7 +233,8 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 DispatchQueue.main.async { self.position = newPos }
                 return
             }
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: newPos),
+            let newLens: CameraLens = (newPos == .back) ? self.lens : .wide
+            guard let device = Self.device(for: newPos, lens: newLens),
                   let newInput = try? AVCaptureDeviceInput(device: device) else { return }
 
             self.session.beginConfiguration()
@@ -197,7 +246,37 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.input = newInput
                 self.configureFrameRate(device)
                 self.store.setMirrored(newPos == .front)
-                DispatchQueue.main.async { self.position = newPos }
+                DispatchQueue.main.async {
+                    self.position = newPos
+                    self.lens = newLens
+                }
+            } else if let current = self.input {
+                self.session.addInput(current)
+            }
+            self.applyRotation()
+            self.session.commitConfiguration()
+        }
+    }
+
+    /// Toggles between the 1x wide and 0.5x ultra-wide rear lenses.
+    func switchLens() {
+        guard position == .back else { return }
+        let newLens: CameraLens = (lens == .wide) ? .ultraWide : .wide
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.configured,
+                  let device = Self.device(for: .back, lens: newLens),
+                  let newInput = try? AVCaptureDeviceInput(device: device) else { return }
+            self.session.beginConfiguration()
+            if let current = self.input {
+                self.session.removeInput(current)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.input = newInput
+                self.configureFrameRate(device)
+                self.store.setMirrored(false)
+                DispatchQueue.main.async { self.lens = newLens }
             } else if let current = self.input {
                 self.session.addInput(current)
             }
@@ -213,7 +292,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
-            try handler.perform([handRequest])
+            try handler.perform([handRequest, faceRequest])
         } catch {
             // ignore failed frames
         }
@@ -222,36 +301,56 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if let results = handRequest.results {
             for observation in results {
                 var pose = HandPose()
-                guard let index = Self.finger(observation, tip: .indexTip, dip: .indexDIP, pip: .indexPIP, mcp: .indexMCP),
-                      let middle = Self.finger(observation, tip: .middleTip, dip: .middleDIP, pip: .middlePIP, mcp: .middleMCP) else {
-                    continue
+
+                func extract(_ tip: VNHumanHandPoseObservation.JointName,
+                             _ dip: VNHumanHandPoseObservation.JointName,
+                             _ pip: VNHumanHandPoseObservation.JointName,
+                             _ mcp: VNHumanHandPoseObservation.JointName) -> FingerPose {
+                    var f = FingerPose()
+                    guard let t = Self.point(observation, tip, minConfidence: 0.02),
+                          let p = Self.point(observation, pip, minConfidence: 0.02),
+                          let m = Self.point(observation, mcp, minConfidence: 0.02) else { return f }
+                    f.tip = t
+                    f.pip = p
+                    f.mcp = m
+                    if let d = Self.point(observation, dip, minConfidence: 0.02) {
+                        f.dip = d
+                    } else {
+                        f.dip = CGPoint(x: (p.x + t.x) * 0.5, y: (p.y + t.y) * 0.5)
+                    }
+                    if let raw = try? observation.recognizedPoint(tip), raw.confidence > 0 {
+                        f.tipConfidence = raw.confidence
+                    }
+                    f.valid = true
+                    return f
                 }
-                pose.index = index
-                pose.middle = middle
 
-                let wrist = Self.point(observation, .wrist, minConfidence: 0.05)
-                let indexMcpPt = Self.point(observation, .indexMCP, minConfidence: 0.05)
-                let middleMcpPt = Self.point(observation, .middleMCP, minConfidence: 0.05)
+                pose.thumb = extract(.thumbTip, .thumbIP, .thumbMP, .thumbCMC)
+                pose.index = extract(.indexTip, .indexDIP, .indexPIP, .indexMCP)
+                pose.middle = extract(.middleTip, .middleDIP, .middlePIP, .middleMCP)
+                pose.ring = extract(.ringTip, .ringDIP, .ringPIP, .ringMCP)
+                pose.little = extract(.littleTip, .littleDIP, .littlePIP, .littleMCP)
 
+                let all: [FingerPose] = [pose.thumb, pose.index, pose.middle, pose.ring, pose.little]
+                let validFingers = all.filter { $0.valid }
+                guard !validFingers.isEmpty else { continue }
+
+                let wrist = Self.point(observation, .wrist, minConfidence: 0.03)
+                let mcpPoints = validFingers.map { $0.mcp }
+                let mcpAvg = CGPoint(
+                    x: mcpPoints.reduce(CGFloat(0)) { $0 + $1.x } / CGFloat(mcpPoints.count),
+                    y: mcpPoints.reduce(CGFloat(0)) { $0 + $1.y } / CGFloat(mcpPoints.count)
+                )
                 if let wrist = wrist {
                     pose.wrist = wrist
-                    let mcpMid: CGPoint
-                    if let i = indexMcpPt, let m = middleMcpPt {
-                        mcpMid = CGPoint(x: (i.x + m.x) * 0.5, y: (i.y + m.y) * 0.5)
-                    } else {
-                        mcpMid = CGPoint(x: (index.mcp.x + middle.mcp.x) * 0.5, y: (index.mcp.y + middle.mcp.y) * 0.5)
-                    }
                     pose.palm = CGPoint(
-                        x: wrist.x * 0.45 + index.mcp.x * 0.2 + middle.mcp.x * 0.2 + mcpMid.x * 0.15,
-                        y: wrist.y * 0.45 + index.mcp.y * 0.2 + middle.mcp.y * 0.2 + mcpMid.y * 0.15
+                        x: wrist.x * 0.42 + mcpAvg.x * 0.58,
+                        y: wrist.y * 0.42 + mcpAvg.y * 0.58
                     )
-                    let size = hypot(mcpMid.x - wrist.x, mcpMid.y - wrist.y)
-                    pose.size = max(0.06, min(0.45, size))
+                    let size = hypot(mcpAvg.x - wrist.x, mcpAvg.y - wrist.y)
+                    pose.size = max(0.05, min(0.45, size * 1.25))
                 } else {
-                    pose.palm = CGPoint(
-                        x: (index.mcp.x + middle.mcp.x) * 0.5,
-                        y: (index.mcp.y + middle.mcp.y) * 0.5
-                    )
+                    pose.palm = mcpAvg
                     pose.size = 0.16
                 }
                 pose.valid = true
@@ -260,40 +359,19 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             }
         }
 
+        var face = FacePose()
+        if let bbox = faceRequest.results?.first?.boundingBox {
+            face.center = CGPoint(x: bbox.midX, y: 1.0 - bbox.midY)
+            face.size = CGSize(width: bbox.width, height: bbox.height)
+            face.valid = true
+        }
+
         store.update(
             buffer: pixelBuffer,
             imageAspect: CGFloat(width) / CGFloat(max(height, 1)),
-            hands: hands
+            hands: hands,
+            face: face
         )
-    }
-
-    /// Extracts a full 4-joint finger chain. Very tolerant confidence threshold: when two fingers are
-    /// pressed together Vision's confidence sometimes dips, and dropping a joint is what made the orb
-    /// "fall off" the finger.
-    private static func finger(_ observation: VNHumanHandPoseObservation,
-                               tip: VNHumanHandPoseObservation.JointName,
-                               dip: VNHumanHandPoseObservation.JointName,
-                               pip: VNHumanHandPoseObservation.JointName,
-                               mcp: VNHumanHandPoseObservation.JointName) -> FingerPose? {
-        guard let tipPt = point(observation, tip, minConfidence: 0.02),
-              let pipPt = point(observation, pip, minConfidence: 0.02),
-              let mcpPt = point(observation, mcp, minConfidence: 0.02) else {
-            return nil
-        }
-        var f = FingerPose()
-        f.tip = tipPt
-        f.pip = pipPt
-        f.mcp = mcpPt
-        if let dipPt = point(observation, dip, minConfidence: 0.02) {
-            f.dip = dipPt
-        } else {
-            f.dip = CGPoint(x: (pipPt.x + tipPt.x) * 0.5, y: (pipPt.y + tipPt.y) * 0.5)
-        }
-        if let raw = try? observation.recognizedPoint(tip), raw.confidence > 0 {
-            f.tipConfidence = raw.confidence
-        }
-        f.valid = true
-        return f
     }
 
     /// How open the palm is: average straightness of the four long fingers (0 curled .. 1 straight).
