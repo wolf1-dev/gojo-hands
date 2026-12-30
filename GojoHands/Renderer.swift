@@ -1,0 +1,148 @@
+import Foundation
+import MetalKit
+import AVFoundation
+import CoreVideo
+import QuartzCore
+import simd
+
+/// Must match `Uniforms` in Shaders.metal.
+struct Uniforms {
+    var resTime: SIMD4<Float> // x: drawable width, y: drawable height, z: time, w: camera texture aspect
+    var misc: SIMD4<Float>    // x: mirrored (0/1), y: camera valid (0/1), z: orb count, w: purple glow
+    var flash: SIMD4<Float>   // x: flash, y: shake, z/w: reserved
+}
+
+final class Renderer: NSObject, MTKViewDelegate {
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private let sampler: MTLSamplerState
+    private var textureCache: CVMetalTextureCache?
+    private let store: FrameStore
+    private let sim = EffectsSimulator()
+    private let statusSink: (String) -> Void
+
+    private var lastTime: CFTimeInterval = 0
+    private var lastStatusTime: CFTimeInterval = 0
+    private var lastStatus: String = ""
+
+    init(device: MTLDevice, store: FrameStore, statusSink: @escaping (String) -> Void) {
+        self.device = device
+        self.store = store
+        self.statusSink = statusSink
+        self.commandQueue = device.makeCommandQueue()!
+
+        let library = device.makeDefaultLibrary()!
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "compositeFragment")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        self.pipeline = try! device.makeRenderPipelineState(descriptor: descriptor)
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        self.sampler = device.makeSamplerState(descriptor: samplerDescriptor)!
+
+        super.init()
+
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        self.textureCache = cache
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard let drawable = view.currentDrawable else { return }
+        guard let passDescriptor = view.currentRenderPassDescriptor else { return }
+
+        let now = CACurrentMediaTime()
+        var dt = lastTime == 0 ? (1.0 / 60.0) : (now - lastTime)
+        if dt > 0.1 { dt = 0.1 }
+        if dt <= 0 { dt = 1.0 / 60.0 }
+        lastTime = now
+        let time = Float(now.truncatingRemainder(dividingBy: 3600.0))
+
+        let drawableW = Float(view.drawableSize.width)
+        let drawableH = Float(view.drawableSize.height)
+        guard drawableW > 1, drawableH > 1 else { return }
+        let screenAspect = drawableW / drawableH
+
+        // Camera frame + hands.
+        let snap = store.snapshot()
+        defer { store.release(snap.buffer) }
+
+        var camTexture: MTLTexture?
+        var camAspect: Float = screenAspect
+        var camValid: Float = 0
+        if let buffer = snap.buffer, let cache = textureCache {
+            let w = CVPixelBufferGetWidth(buffer)
+            let h = CVPixelBufferGetHeight(buffer)
+            var cvTexture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, buffer, nil, .bgra8Unorm, w, h, 0, &cvTexture
+            )
+            if status == kCVReturnSuccess, let cvTexture = cvTexture, let tex = CVMetalTextureGetTexture(cvTexture) {
+                camTexture = tex
+                camValid = 1
+                camAspect = Float(w) / Float(max(h, 1))
+            }
+        }
+
+        // Simulate.
+        let frame = sim.update(
+            hands: snap.hands,
+            imageAspect: snap.imageAspect,
+            screenAspect: CGFloat(screenAspect),
+            mirrored: snap.mirrored,
+            time: time,
+            dt: Float(dt)
+        )
+
+        // Hint text (throttled).
+        if frame.status != lastStatus && now - lastStatusTime > 0.09 {
+            lastStatus = frame.status
+            lastStatusTime = now
+            let text = frame.status
+            let sink = statusSink
+            DispatchQueue.main.async {
+                sink(text)
+            }
+        }
+
+        // Uniforms.
+        var uniforms = Uniforms(
+            resTime: SIMD4<Float>(drawableW, drawableH, time, camAspect),
+            misc: SIMD4<Float>(snap.mirrored ? 1 : 0, camValid, Float(frame.orbs.count), frame.purpleGlow),
+            flash: SIMD4<Float>(frame.flash, frame.shake, 0, 0)
+        )
+
+        var orbs = frame.orbs
+        if orbs.count > 24 {
+            orbs = Array(orbs.prefix(24))
+        }
+        if orbs.isEmpty {
+            orbs = [OrbGPU(posRadius: SIMD4<Float>(-10, -10, 0, 0), colorIntensity: SIMD4<Float>(0, 0, 0, 0), params: SIMD4<Float>(0, 0, 0, 0))]
+        }
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else { return }
+
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        orbs.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                encoder.setFragmentBytes(base, length: raw.count, index: 1)
+            }
+        }
+        encoder.setFragmentTexture(camTexture, index: 0)
+        encoder.setFragmentSamplerState(sampler, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+}
