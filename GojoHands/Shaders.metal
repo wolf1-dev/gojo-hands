@@ -63,6 +63,28 @@ float ringBand(float q, float c, float w) {
     return exp(-t * t);
 }
 
+
+// ---- Shared pseudo-3D sphere shading (glass/energy ball like the TikTok mask) ----
+float3 sphereShade(float2 p, float q, float3 col, float energy) {
+    float z = sqrt(max(0.0, 1.0 - min(q * q, 1.0)));
+    float3 n = float3(p.x, p.y, z);
+    float3 L1 = normalize(float3(-0.42, -0.55, 0.72));
+    float3 L2 = normalize(float3(0.55, 0.48, 0.68));
+    float d1 = max(0.0, dot(n, L1));
+    float d2 = max(0.0, dot(n, L2));
+    float3 H1 = normalize(L1 + float3(0.0, 0.0, 1.0));
+    float spec = pow(max(0.0, dot(n, H1)), 42.0);
+    float specSoft = pow(max(0.0, dot(n, H1)), 9.0);
+    float fres = pow(1.0 - z, 2.4);
+    float shell = smoothstep(1.02, 0.94, q);
+    float inner = smoothstep(1.02, 0.2, q);
+    float3 c = col * shell * (0.22 + 0.95 * d1 + 0.42 * d2) * (0.75 + 0.55 * energy);
+    c += col * shell * fres * (1.35 + 0.4 * energy);
+    c += col * shell * inner * 0.22 * energy;
+    c += float3(1.0, 0.98, 1.0) * shell * (spec * 2.1 + specSoft * 0.35);
+    return c;
+}
+
 float3 energyOrb(float2 delta, float r, float3 col, float time, float phase, float kind, float charge, float seed) {
     float2 p = delta / max(r, 0.001);
     float q = length(p);
@@ -98,7 +120,9 @@ float3 energyOrb(float2 delta, float r, float3 col, float time, float phase, flo
         c += col * ringOut * 0.75;
         c += mix(col, float3(1.0), 0.5) * rays * rayBand * 0.55;
         c += mix(col, float3(1.0), 0.55) * sparks * sparkBand * 2.4;
-        c += float3(1.0, 0.97, 1.0) * core * 2.4;
+        c += float3(1.0, 0.97, 1.0) * core * 1.15;
+        c *= 0.55;
+        c += sphereShade(p, q, col, 0.65 + 0.5 * plasma);
         return c;
     }
 
@@ -130,7 +154,9 @@ float3 energyOrb(float2 delta, float r, float3 col, float time, float phase, flo
         c += mix(col, float3(1.0, 0.85, 1.0), 0.5) * rays * rayBand * (0.55 + charge * 2.0);
         c += mix(col, float3(1.0), 0.35) * (ring1 * 0.85 + ring2 * 0.45);
         c += float3(0.92, 0.82, 1.0) * arc * arcBand * (0.5 + charge * 1.8);
-        c += float3(1.0, 0.93, 1.0) * core * (2.0 + charge * 1.6);
+        c += float3(1.0, 0.93, 1.0) * core * (1.0 + charge * 0.6);
+        c *= 0.55;
+        c += sphereShade(p, q, col, 0.8 + 0.5 * charge + 0.4 * plasma);
         return c;
     }
 
@@ -185,7 +211,8 @@ float3 elementOrb(float2 delta, float r, float3 col, float time, float phase, fl
     float core = exp(-q * q * 9.5);
     float rim = ringBand(q, 0.95, 0.075);
     float halo = 0.11 / (1.0 + q * q * 0.16);
-    float3 c = col * (halo * 0.7 + rim * 0.9);
+    float3 c = col * (halo * 0.55 + rim * 0.55);
+    c += sphereShade(p, q, col, 0.85);
     float t = time + phase;
 
     if (kind > 9.5) {

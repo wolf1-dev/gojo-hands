@@ -106,6 +106,8 @@ final class EffectsSimulator {
 
     private var phase: Phase = .none
     private var phaseTime: Float = 0
+    private var chosenBlue = [1, 1]
+    private var chosenRed = [2, 2]
     private var purpleBlueSlot = 0
     private var purpleRedSlot = 0
     private var purplePos = CGPoint.zero
@@ -285,16 +287,29 @@ final class EffectsSimulator {
             handSlots[s].palmVel.dy *= decay
         }
 
-        // 2. Finger anchors (index -> blue, middle -> red) with hysteresis.
+        // 2. Finger anchors. Gojo/Avatar: ANY two of index/middle/ring (thumb and little are never used).
+        // Blue takes the lower finger id, red the higher one; hysteresis keeps colors stable.
         var rawIndex = [CGPoint?](repeating: nil, count: 2)
         var rawMiddle = [CGPoint?](repeating: nil, count: 2)
         for h in mapped {
             let onT: CGFloat = 0.80
             let offT: CGFloat = 0.68
-            let iOn = h.iValid && h.iStraight > (blue[h.slot].active ? offT : onT)
-            let mOn = h.mValid && h.mStraight > (red[h.slot].active ? offT : onT)
-            if iOn { rawIndex[h.slot] = h.iTip }
-            if mOn { rawMiddle[h.slot] = h.mTip }
+            var extended: [Int] = []
+            for f in 1...3 { // index, middle, ring
+                guard h.fingerValid[f] else { continue }
+                let active = (f == chosenBlue[h.slot] && blue[h.slot].active) || (f == chosenRed[h.slot] && red[h.slot].active)
+                if h.straights[f] > (active ? offT : onT) { extended.append(f) }
+            }
+            if extended.isEmpty { continue }
+            let bf = extended.first(where: { $0 == chosenBlue[h.slot] }) ?? extended[0]
+            var rf: Int? = extended.first(where: { $0 != bf })
+            if rf == nil, chosenRed[h.slot] != bf, extended.contains(chosenRed[h.slot]) { rf = chosenRed[h.slot] }
+            chosenBlue[h.slot] = bf
+            rawIndex[h.slot] = h.tips[bf]
+            if let r = rf {
+                chosenRed[h.slot] = r
+                rawMiddle[h.slot] = h.tips[r]
+            }
         }
         for s in 0..<2 {
             Self.stepAnchor(&blue[s], raw: rawIndex[s], dt: dt)
