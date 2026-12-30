@@ -121,8 +121,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         )
 
         var orbs = frame.orbs
-        if orbs.count > 24 {
-            orbs = Array(orbs.prefix(24))
+        if orbs.count > EffectsSimulator.maxOrbs {
+            orbs = Array(orbs.prefix(EffectsSimulator.maxOrbs))
         }
         if orbs.isEmpty {
             orbs = [OrbGPU(posRadius: SIMD4<Float>(-10, -10, 0, 0), colorIntensity: SIMD4<Float>(0, 0, 0, 0), params: SIMD4<Float>(0, 0, 0, 0))]

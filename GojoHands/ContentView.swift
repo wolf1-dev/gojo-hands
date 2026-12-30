@@ -109,7 +109,8 @@ struct MetalCameraView: UIViewRepresentable {
         let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = 120
+        view.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         view.isOpaque = true
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = false

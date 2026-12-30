@@ -12,7 +12,7 @@ struct Uniforms {
 struct OrbGPU {
     float4 posRadius;      // x, y: normalized screen center (top-left), z: radius (fraction of height)
     float4 colorIntensity; // rgb + intensity
-    float4 params;         // x: kind (0 orb, 1 purple core, 2 blast, 3 shockwave ring), y: phase, z: a (charge / ring thickness)
+    float4 params;         // x: kind (0 orb, 1 purple, 2 projectile/core, 3 ring, 4 spark), y: phase, z: a, w: b
 };
 
 struct VOut {
@@ -57,56 +57,95 @@ float fbm(float2 p) {
     return v;
 }
 
-float3 energyOrb(float2 delta, float r, float3 col, float time, float phase, float kind, float charge) {
-    float d = length(delta);
-    float q = d / max(r, 0.0001);
-    if (q > 7.0) { return float3(0.0); }
+float ringBand(float q, float c, float w) {
+    float t = (q - c) / w;
+    return exp(-t * t);
+}
 
-    float2 p = delta / max(r, 0.0001);
-    bool isPurple = (kind > 0.5 && kind < 1.5);
-    bool isBlast = (kind > 1.5 && kind < 2.5);
-
-    // Core & body.
-    float core = exp(-q * q * (isBlast ? 5.0 : 9.0));
-    float body = exp(-q * q * 2.0);
-    float inside = smoothstep(1.25, 0.35, q);
-
-    // Swirling plasma inside the sphere.
-    float n1 = fbm(p * 1.9 + float2(time * 0.55 + phase, -time * 0.42 + phase * 1.3));
-    float n2 = fbm(p * 3.8 + float2(-time * 0.8, time * 0.65) + n1 * 1.6);
+float3 energyOrb(float2 delta, float r, float3 col, float time, float phase, float kind, float charge, float seed) {
+    float2 p = delta / max(r, 0.001);
+    float q = length(p);
+    if (q > 7.5) { return float3(0.0); }
     float ang = atan2(delta.y, delta.x);
-    float swirl = 0.5 + 0.5 * sin(ang * 2.0 + q * 4.5 - time * 4.5 + n2 * 6.0 + phase * 3.0);
-    float plasma = inside * (0.30 + 0.70 * swirl * (0.40 + n1));
 
-    // Bright animated rim.
-    float rimT = (q - 0.92) / 0.10;
-    float rim = exp(-rimT * rimT) * (0.55 + 0.45 * sin(ang * 5.0 + time * 3.0 + phase));
-    rim *= smoothstep(1.45, 1.05, q);
+    if (kind < 0.5) {
+        // ---- Blue / Red fingertip orb ----
+        float core = exp(-q * q * 11.0);
+        float body = smoothstep(1.05, 0.5, q);
 
-    // Corona + wide halo.
-    float corona = 0.30 / (1.0 + q * q * 1.1);
-    float halo = 0.075 / (1.0 + q * q * 0.16);
+        float n1 = fbm(p * 1.7 + float2(time * 0.55 + phase, -time * 0.42 + phase * 1.7));
+        float n2 = fbm(p * 3.4 + float2(-time * 0.85, time * 0.70) + n1 * 1.4 + phase * 0.7);
+        float angW = ang + n2 * 1.1 + time * 0.8;
+        float arms = pow(0.5 + 0.5 * sin(angW * 2.0 + q * 5.0 - time * 5.0 + phase * 2.0), 2.0);
+        float plasma = body * (0.20 + 1.05 * arms * (0.35 + n1));
 
-    // Orbital ring + sparks.
-    float ringQ = isPurple ? 1.75 : 1.55;
-    float ringW = isPurple ? 0.075 : 0.05;
-    float ringT = (q - ringQ) / ringW;
-    float ring = exp(-ringT * ringT);
-    float ringMod = 0.45 + 0.55 * sin(ang * 3.0 + time * (isPurple ? 5.0 : 2.6) + phase);
-    float sparks = pow(max(0.0, fbm(float2(ang * 1.6 + phase, time * 0.7 + phase)) - 0.5) * 2.2, 3.0);
-    float sparkBand = smoothstep(ringQ + 0.6, ringQ + 0.1, q) * smoothstep(ringQ - 0.6, ringQ - 0.12, q);
+        float rim = ringBand(q, 0.95, 0.08) * (0.6 + 0.4 * sin(ang * 5.0 + time * 3.6 + phase));
+        float rim2 = ringBand(q, 0.60, 0.055) * 0.35;
+        float ringOut = ringBand(q, 1.55 + 0.06 * sin(time * 2.4 + phase), 0.06);
+        ringOut *= 0.35 + 0.65 * pow(0.5 + 0.5 * sin(ang * 3.0 + time * 3.2 + phase), 2.0);
 
-    float3 c = col * (body * 0.85 + corona * 0.95 + halo * 0.5 + plasma * 1.35 + rim * 0.5);
-    c += col * ring * ringMod * (isPurple ? 0.75 : 0.55);
-    c += mix(col, float3(1.0), 0.5) * sparks * sparkBand * 2.4;
-    c += float3(1.0, 0.97, 1.0) * core * (isBlast ? 3.4 : (isPurple ? 2.6 : 2.3));
+        float rays = pow(max(0.0, sin(ang * 4.0 + time * 2.4 + n1 * 4.0 + phase)), 16.0);
+        float rayBand = smoothstep(0.2, 0.6, q) * smoothstep(2.4, 1.0, q);
 
-    if (isPurple) {
-        // Rotating energy rays for the Hollow Purple core.
-        float rays = pow(max(0.0, sin(ang * 7.0 + time * 6.0 + n1 * 4.0)), 10.0);
-        float rayBand = smoothstep(0.15, 0.45, q) * smoothstep(2.6, 1.0, q);
-        c += mix(col, float3(1.0), 0.35) * rays * rayBand * (0.45 + charge * 1.7);
+        float corona = 0.32 / (1.0 + q * q * 1.15);
+        float halo = 0.085 / (1.0 + q * q * 0.14);
+
+        float sparks = pow(max(0.0, fbm(float2(ang * 1.5 + phase + seed, time * 0.8 + phase)) - 0.52) * 2.6, 3.0);
+        float sparkBand = smoothstep(2.7, 1.5, q) * smoothstep(0.95, 1.15, q);
+
+        float3 c = col * (body * 0.95 + plasma * 1.55 + corona * 0.85 + halo * 0.55 + rim * 0.95 + rim2);
+        c += col * ringOut * 0.75;
+        c += mix(col, float3(1.0), 0.5) * rays * rayBand * 0.55;
+        c += mix(col, float3(1.0), 0.55) * sparks * sparkBand * 2.4;
+        c += float3(1.0, 0.97, 1.0) * core * 2.4;
+        return c;
     }
+
+    if (kind < 1.5) {
+        // ---- Hollow Purple sphere ----
+        float core = exp(-q * q * 7.0);
+        float body = smoothstep(1.06, 0.55, q);
+
+        float n1 = fbm(p * 1.5 + float2(time * 0.75 + phase, -time * 0.60 + phase * 1.3) + seed);
+        float n2 = fbm(p * 3.1 + float2(-time * 1.05, time * 0.80) + n1 * 1.5 + phase);
+        float angW = ang + n2 * 1.6 + time * 1.4;
+        float arms = pow(0.5 + 0.5 * sin(angW * 3.0 - q * 4.5 - time * 6.5), 3.0);
+        float plasma = body * (0.16 + 1.25 * arms * (0.30 + n1));
+
+        float rim = ringBand(q, 0.96, 0.065) * (0.7 + 0.3 * sin(ang * 6.0 - time * 8.0 + phase));
+        float rays = pow(max(0.0, sin(ang * 8.0 + time * 6.0 + n1 * 5.0 + phase)), 12.0);
+        float rayBand = smoothstep(0.20, 0.55, q) * smoothstep(3.0, 1.0, q);
+
+        float halo = 0.115 / (1.0 + q * q * 0.13);
+        float corona = 0.40 / (1.0 + q * q * 1.10);
+        float ring1 = ringBand(q, 1.42 + 0.10 * sin(time * 3.0 + phase), 0.07);
+        float ring2 = ringBand(q, 1.90 + 0.08 * sin(time * 2.1 + phase * 2.0), 0.045);
+
+        // Jagged electric spokes around the rim while charging.
+        float arc = pow(max(0.0, sin(ang * 13.0 + n2 * 9.0 + time * 11.0)), 28.0);
+        float arcBand = smoothstep(0.9, 1.05, q) * smoothstep(2.1, 1.3, q);
+
+        float3 c = col * (body * 0.85 + plasma * 1.75 + corona * 0.85 + halo * 0.55 + rim * 1.0);
+        c += mix(col, float3(1.0, 0.85, 1.0), 0.5) * rays * rayBand * (0.55 + charge * 2.0);
+        c += mix(col, float3(1.0), 0.35) * (ring1 * 0.85 + ring2 * 0.45);
+        c += float3(0.92, 0.82, 1.0) * arc * arcBand * (0.5 + charge * 1.8);
+        c += float3(1.0, 0.93, 1.0) * core * (2.0 + charge * 1.6);
+        return c;
+    }
+
+    // ---- Projectile / detonation core ----
+    float core = exp(-q * q * (6.0 + charge * 2.0));
+    float body = smoothstep(1.0, 0.15, q);
+    float n1 = fbm(p * 2.0 + float2(-time * 1.8, time * 1.1) + phase);
+    float streaks = pow(0.5 + 0.5 * sin(ang * 9.0 + n1 * 8.0 - time * 10.0), 5.0);
+    float corona = 0.55 / (1.0 + q * q * 0.9);
+    float halo = 0.16 / (1.0 + q * q * 0.18);
+    float rays = pow(max(0.0, sin(ang * 12.0 + n1 * 7.0 + time * 8.0)), 10.0);
+    rays *= smoothstep(0.3, 0.8, q) * smoothstep(3.0, 1.0, q);
+
+    float3 c = col * (body * 1.25 + streaks * body * 1.35 + corona * (0.75 + charge * 0.4) + halo * 0.6);
+    c += mix(col, float3(1.0), 0.6) * rays * 0.9;
+    c += float3(1.0, 0.95, 1.0) * core * (2.8 + charge * 1.2);
     return c;
 }
 
@@ -117,11 +156,23 @@ float3 shockRing(float2 delta, float r, float thick, float3 col, float alpha) {
     float ring = exp(-t * t);
     // Soft wake trailing behind the front.
     float behind = max(0.0, r - d);
-    float wake = exp(-behind / max(r * 0.16, 0.001)) * step(d, r) * 0.30;
+    float wake = exp(-behind / max(r * 0.20, 0.001)) * step(d, r) * 0.38;
     // Thin bright leading edge.
-    float leadT = (d - r * 1.01) / max(w * 0.35, 0.0005);
-    float lead = exp(-leadT * leadT) * 0.6;
-    return col * (ring + wake + lead) * alpha;
+    float leadT = (d - r * 1.015) / max(w * 0.32, 0.0004);
+    float lead = exp(-leadT * leadT) * 0.9;
+    // Soft secondary inner echo.
+    float inner = exp(-pow((d - r * 0.86) / max(w * 2.4, 0.001), 2.0)) * 0.28;
+    float3 c = mix(col, float3(1.0, 0.95, 1.0), 0.38) * (ring + lead) + col * (wake + inner);
+    return c * alpha;
+}
+
+float3 spark(float2 delta, float r, float3 col, float time, float phase) {
+    float q = length(delta) / max(r, 0.0005);
+    if (q > 7.0) { return float3(0.0); }
+    float glow = exp(-q * q * 3.2);
+    float core = exp(-q * q * 13.0);
+    float tw = 0.75 + 0.25 * sin(time * 24.0 + phase * 3.0);
+    return (col * glow * 1.15 + mix(col, float3(1.0), 0.65) * core * 1.7) * tw;
 }
 
 fragment float4 compositeFragment(VOut in [[stage_in]],
@@ -134,9 +185,39 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     float time = u.resTime.z;
     float screenAspect = u.resTime.x / max(u.resTime.y, 1.0);
     float camAspect = u.resTime.w;
+    float2 aspectVec = float2(screenAspect, 1.0);
     float2 vq = uv - 0.5;
+    int count = int(u.misc.z);
 
-    float3 cam = float3(0.015, 0.015, 0.035);
+    // 1. Screen-space lensing / refraction from the energy effects.
+    float2 warp = float2(0.0);
+    for (int i = 0; i < 80; i++) {
+        if (i >= count) { break; }
+        OrbGPU o = orbs[i];
+        float kind = o.params.x;
+        if (kind > 3.5) { continue; }
+        float2 delta = (uv - o.posRadius.xy) * aspectVec;
+        float r = o.posRadius.z;
+        float d = length(delta);
+        if (d < 0.0001) { continue; }
+        float2 dir = delta / d;
+        float q = d / max(r, 0.001);
+        float w = o.colorIntensity.w;
+        if (kind < 0.5) {
+            warp += -dir * 0.0035 * min(w, 2.0) * exp(-q * q * 0.45);
+        } else if (kind < 1.5) {
+            warp += -dir * 0.0070 * min(w, 3.0) * exp(-q * q * 0.30);
+        } else if (kind < 2.5) {
+            warp += -dir * 0.0090 * min(w, 3.0) * exp(-q * q * 0.33);
+        } else {
+            // Ring refraction: pushes pixels away from the thin shock front.
+            float thick = max(o.params.z, 0.005);
+            float t = (d - r) / max(r * thick, 0.0008);
+            warp += dir * 0.010 * min(w, 2.0) * exp(-t * t);
+        }
+    }
+
+    float3 cam = float3(0.012, 0.012, 0.03);
 
     if (u.misc.y > 0.5) {
         float rel = camAspect / max(screenAspect, 0.0001);
@@ -150,61 +231,64 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
         if (u.misc.x > 0.5) {
             cuv.x = 1.0 - cuv.x;
         }
-        // Subtle impact shake.
+        float2 warpUV = warp / aspectVec;
         float2 sh = u.flash.y * 0.007 * float2(sin(time * 91.0), cos(time * 77.0));
-        cuv = clamp(cuv + sh, 0.002, 0.998);
+        cuv = clamp(cuv + warpUV + sh, 0.002, 0.998);
         cam = camTex.sample(camSampler, cuv).rgb;
 
-        // Stylization: slightly richer colors.
+        // Cinematic grade: a touch of contrast + cool shadows.
         float luma = dot(cam, float3(0.299, 0.587, 0.114));
-        cam = mix(float3(luma), cam, 1.10);
-        cam = pow(max(cam, float3(0.0)), float3(1.04));
+        cam = mix(float3(luma), cam, 1.12);
+        cam = pow(max(cam, float3(0.0)), float3(0.96));
+        cam *= float3(0.98, 0.99, 1.03);
 
         // Vignette.
         float vig = smoothstep(0.42, 0.98, length(vq) * 1.28);
-        cam *= 1.0 - 0.36 * vig;
+        cam *= 1.0 - 0.40 * vig;
     }
 
-    // Additive energy effects.
+    // 2. Additive energy effects.
     float3 fx = float3(0.0);
-    int count = int(u.misc.z);
-    float2 aspectVec = float2(screenAspect, 1.0);
-    for (int i = 0; i < 24; i++) {
+    for (int i = 0; i < 80; i++) {
         if (i >= count) { break; }
         OrbGPU o = orbs[i];
-        float2 center = o.posRadius.xy;
+        float2 delta = (uv - o.posRadius.xy) * aspectVec;
         float radius = o.posRadius.z;
-        float2 delta = (uv - center) * aspectVec;
         float3 col = o.colorIntensity.rgb;
         float intensity = o.colorIntensity.w;
         float kind = o.params.x;
         float phase = o.params.y;
         if (kind < 2.5) {
-            float charge = (kind > 0.5 && kind < 1.5) ? o.params.z : 0.0;
-            fx += energyOrb(delta, radius, col, time, phase, kind, charge) * intensity;
-        } else {
+            fx += energyOrb(delta, radius, col, time, phase, kind, o.params.z, o.params.w) * intensity;
+        } else if (kind < 3.5) {
             fx += shockRing(delta, radius, o.params.z, col, intensity);
+        } else {
+            fx += spark(delta, radius, col, time, phase) * intensity;
         }
     }
 
-    // Ambient purple light while charging / exploding.
+    // 3. Ambient purple light while charging / exploding.
     float glow = u.misc.w;
     if (glow > 0.001) {
-        float fall = 1.0 - smoothstep(0.12, 0.85, length(vq) * 1.35);
-        cam += float3(0.42, 0.16, 0.95) * glow * (0.20 + 0.80 * fall);
+        float fall = 1.0 - smoothstep(0.12, 0.90, length(vq) * 1.32);
+        cam += float3(0.42, 0.16, 0.95) * glow * (0.16 + 0.62 * fall);
     }
 
     float3 col = cam + fx;
 
-    // Filmic-ish tonemap.
-    col = 1.0 - exp(-col * 1.15);
+    // 4. Filmic-ish tonemap + saturation.
+    col = 1.0 - exp(-col * 1.20);
+    float l2 = dot(col, float3(0.299, 0.587, 0.114));
+    col = mix(float3(l2), col, 1.08);
 
     // Impact flash toward white-violet.
-    col = mix(col, float3(0.93, 0.86, 1.0), u.flash.x * 0.85);
+    col = mix(col, float3(0.93, 0.86, 1.0), u.flash.x * 0.80);
 
-    // Soft vignette on the final composite.
-    float edge = 1.0 - 0.18 * smoothstep(0.55, 1.05, length(vq) * 1.25);
+    // Soft vignette + very light film grain.
+    float edge = 1.0 - 0.16 * smoothstep(0.55, 1.05, length(vq) * 1.25);
     col *= edge;
+    float grain = hash21(uv * u.resTime.xy + fract(time) * 91.7) - 0.5;
+    col += grain * 0.016;
 
-    return float4(col, 1.0);
+    return float4(clamp(col, 0.0, 1.0), 1.0);
 }

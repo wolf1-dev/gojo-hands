@@ -6,7 +6,7 @@ import simd
 struct OrbGPU {
     var posRadius: SIMD4<Float>      // x, y: screen-normalized center (top-left origin), z: radius (fraction of height)
     var colorIntensity: SIMD4<Float> // rgb: color, w: intensity
-    var params: SIMD4<Float>         // x: kind, y: phase, z: a, w: b
+    var params: SIMD4<Float>         // x: kind (0 orb, 1 purple, 2 projectile/core, 3 ring, 4 spark), y: phase, z: a, w: b
 }
 
 struct SimFrame {
@@ -17,20 +17,26 @@ struct SimFrame {
     var status: String
 }
 
-/// All gameplay logic: finger anchors, orb merge into Hollow Purple, launch + shockwaves.
+/// All gameplay logic: fingertip anchors, blue+red merge into Hollow Purple, charging,
+/// throwing the purple sphere, projectile flight, detonation, shockwaves and particle sparks.
 /// All positions are in "height units": x in [0, aspect], y in [0, 1], screen top-left origin.
 final class EffectsSimulator {
-    private static let maxOrbs = 24
+    static let maxOrbs = 80
 
     private struct Anchor {
         var pos: CGPoint = .zero
         var target: CGPoint = .zero
+        var vel: CGVector = .zero
         var strength: Float = 0
         var active: Bool = false
     }
 
     private struct HandSlot {
         var palm: CGPoint? = nil
+        var lastPalm: CGPoint = .zero
+        var seenAgo: Float = 10
+        var palmVel: CGVector = .zero
+        var size: CGFloat = 0.18
     }
 
     private struct Ring {
@@ -43,55 +49,98 @@ final class EffectsSimulator {
         var strength: Float = 1
     }
 
+    private struct Particle {
+        var pos: CGPoint
+        var vel: CGVector
+        var life: Float
+        var maxLife: Float
+        var radius: Float
+        var color: SIMD3<Float>
+        var drag: Float
+    }
+
+    private struct TrailSample {
+        var pos: CGPoint
+        var age: Float
+        var size: Float
+    }
+
     private struct MappedHand {
+        var slot: Int
         var palm: CGPoint
+        var size: CGFloat
         var iTip: CGPoint
         var iPip: CGPoint
         var iMcp: CGPoint
         var mTip: CGPoint
         var mPip: CGPoint
         var mMcp: CGPoint
+        var iStraight: CGFloat
+        var mStraight: CGFloat
+    }
+
+    private enum Phase {
+        case none
+        case merging
+        case charged
+        case flying
+        case blast
     }
 
     private var handSlots = [HandSlot](repeating: HandSlot(), count: 2)
     private var blue = [Anchor](repeating: Anchor(), count: 2)
     private var red = [Anchor](repeating: Anchor(), count: 2)
 
-    private var purpleActive = false
-    private var purplePos = CGPoint.zero
-    private var purpleCharge: Float = 0
+    private var phase: Phase = .none
+    private var phaseTime: Float = 0
     private var purpleBlueSlot = 0
     private var purpleRedSlot = 0
+    private var purplePos = CGPoint.zero
+    private var purpleVel = CGVector.zero
+    private var purpleCharge: Float = 0
     private var purpleSpin: Float = 0
+    private var mergeHalfOffset = CGVector.zero
+    private var mergeRadiusB: CGFloat = 0.12
+    private var mergeRadiusR: CGFloat = 0.12
+    private var mergeVisualBlue = CGPoint.zero
+    private var mergeVisualRed = CGPoint.zero
 
-    private var blastActive = false
-    private var blastTime: Float = 0
-    private var blastStart = CGPoint.zero
-    private var blastTarget = CGPoint.zero
-    private var blastHit = false
-    private var blastTrail: [CGPoint] = []
+    private var projectilePos = CGPoint.zero
+    private var projectileVel = CGVector.zero
+    private var projectileCharge: Float = 0
+    private var projectileDir = CGVector(dx: 0, dy: -1)
+    private var trail: [TrailSample] = []
+    private var blastPos = CGPoint.zero
 
     private var rings: [Ring] = []
+    private var particles: [Particle] = []
     private var flash: Float = 0
     private var shake: Float = 0
     private var cooldown: Float = 0
+    private var lastTime: Float = 0
 
-    private let blueColor = SIMD3<Float>(0.10, 0.42, 1.0)
-    private let redColor = SIMD3<Float>(1.0, 0.10, 0.16)
-    private let purpleColor = SIMD3<Float>(0.58, 0.22, 1.0)
-    private let whiteColor = SIMD3<Float>(0.95, 0.90, 1.0)
+    private let blueColor = SIMD3<Float>(0.10, 0.44, 1.0)
+    private let redColor = SIMD3<Float>(1.0, 0.10, 0.15)
+    private let purpleColor = SIMD3<Float>(0.60, 0.22, 1.0)
+    private let violetColor = SIMD3<Float>(0.40, 0.22, 1.0)
+    private let magentaColor = SIMD3<Float>(0.95, 0.25, 0.85)
+    private let whiteColor = SIMD3<Float>(0.96, 0.92, 1.0)
 
-    private let mergeStart: CGFloat = 0.135
-    private let mergeBreak: CGFloat = 0.30
-    private let chargeDuration: Float = 2.4
-    private let flyTime: Float = 0.34
-    private let hitTime: Float = 0.40
-    private let blastEndTime: Float = 1.15
+    // Tuning constants (height units / seconds).
+    private let mergeDistance: CGFloat = 0.19
+    private let mergeBreakDistance: CGFloat = 0.27
+    private let mergeDuration: Float = 0.22
+    private let chargeDuration: Float = 1.9
+    private let throwSpeedThreshold: CGFloat = 1.10
+    private let flightMaxTime: Float = 0.52
+    private let blastDuration: Float = 1.05
 
     // MARK: - Update
 
     func update(hands: [HandPose], imageAspect: CGFloat, screenAspect: CGFloat, mirrored: Bool, time: Float, dt rawDt: Float) -> SimFrame {
         let dt = min(max(rawDt, 0.0001), 0.05)
+        if lastTime == 0 { lastTime = time }
+        lastTime = time
         let asp = max(screenAspect, 0.2)
         let imgAsp = max(imageAspect, 0.2)
         let rel = imgAsp / asp
@@ -112,317 +161,660 @@ final class EffectsSimulator {
             return CGPoint(x: sx * asp, y: sy)
         }
 
-        // 1. Map detected hands into height units.
-        var mapped: [MappedHand] = []
-        mapped.reserveCapacity(2)
-        for h in hands where h.valid {
-            mapped.append(MappedHand(
-                palm: map(h.palm),
-                iTip: map(h.indexTip), iPip: map(h.indexPip), iMcp: map(h.indexMcp),
-                mTip: map(h.middleTip), mPip: map(h.middlePip), mMcp: map(h.middleMcp)
-            ))
-            if mapped.count == 2 { break }
-        }
-
-        // 2. Assign detections to stable hand slots by palm proximity.
-        var slotOf = [Int](repeating: -1, count: mapped.count)
-        var used = [Bool](repeating: false, count: 2)
-        for (i, h) in mapped.enumerated() {
-            var best = -1
-            var bestD: CGFloat = 0.42
-            for s in 0..<2 where !used[s] {
-                if let p = handSlots[s].palm {
-                    let d = hypot(h.palm.x - p.x, h.palm.y - p.y)
-                    if d < bestD {
-                        bestD = d
-                        best = s
+        // 1. Map detections into screen space and assign stable hand slots by palm proximity.
+        let mapped: [MappedHand] = {
+            var result: [MappedHand] = []
+            var used = [Bool](repeating: false, count: 2)
+            for h in hands where h.valid && h.index.valid && h.middle.valid {
+                let palm = map(h.palm)
+                var best = -1
+                var bestD: CGFloat = 0.55
+                for s in 0..<2 where !used[s] {
+                    if handSlots[s].palm != nil {
+                        let pred = CGPoint(
+                            x: handSlots[s].lastPalm.x + handSlots[s].palmVel.dx * 0.04,
+                            y: handSlots[s].lastPalm.y + handSlots[s].palmVel.dy * 0.04
+                        )
+                        let d = hypot(palm.x - pred.x, palm.y - pred.y)
+                        if d < bestD {
+                            bestD = d
+                            best = s
+                        }
                     }
                 }
-            }
-            if best < 0 {
-                for s in 0..<2 where !used[s] {
-                    best = s
-                    break
+                if best < 0 {
+                    for s in 0..<2 where !used[s] {
+                        best = s
+                        break
+                    }
                 }
-            }
-            if best >= 0 {
+                if best < 0 { continue }
                 used[best] = true
-                slotOf[i] = best
-                handSlots[best].palm = h.palm
+
+                let iTip = map(h.index.tip), iPip = map(h.index.pip), iMcp = map(h.index.mcp)
+                let mTip = map(h.middle.tip), mPip = map(h.middle.pip), mMcp = map(h.middle.mcp)
+
+                // Straightness of each finger: 1.0 = fully straight, ~0.4 = curled into a fist.
+                // Much more stable than tip/mcp ratio and keeps working when fingers are pressed together.
+                func straight(_ tip: CGPoint, _ pip: CGPoint, _ mcp: CGPoint) -> CGFloat {
+                    let chain = hypot(pip.x - mcp.x, pip.y - mcp.y) + hypot(tip.x - pip.x, tip.y - pip.y)
+                    return hypot(tip.x - mcp.x, tip.y - mcp.y) / max(chain, 0.0001)
+                }
+
+                // Palm displacement -> palm velocity (used as a fallback throw signal).
+                let prev = handSlots[best].lastPalm
+                if handSlots[best].palm != nil {
+                    let rawV = CGVector(dx: (palm.x - prev.x) / CGFloat(dt), dy: (palm.y - prev.y) / CGFloat(dt))
+                    let k: CGFloat = CGFloat(1 - exp(-dt * 14))
+                    handSlots[best].palmVel.dx += (rawV.dx - handSlots[best].palmVel.dx) * k
+                    handSlots[best].palmVel.dy += (rawV.dy - handSlots[best].palmVel.dy) * k
+                }
+                handSlots[best].lastPalm = palm
+                handSlots[best].palm = palm
+                handSlots[best].seenAgo = 0
+                handSlots[best].size = h.size
+
+                result.append(MappedHand(
+                    slot: best, palm: palm, size: h.size,
+                    iTip: iTip, iPip: iPip, iMcp: iMcp,
+                    mTip: mTip, mPip: mPip, mMcp: mMcp,
+                    iStraight: straight(iTip, iPip, iMcp),
+                    mStraight: straight(mTip, mPip, mMcp)
+                ))
+                if result.count == 2 { break }
             }
+            return result
+        }()
+
+        for s in 0..<2 where !mapped.contains(where: { $0.slot == s }) {
+            handSlots[s].seenAgo = min(10, handSlots[s].seenAgo + dt)
+            let decay = CGFloat(exp(-dt * 6))
+            handSlots[s].palmVel.dx *= decay
+            handSlots[s].palmVel.dy *= decay
         }
 
-        // 3. Finger anchors (index -> blue, middle -> red).
+        // 2. Finger anchors (index -> blue, middle -> red) with hysteresis.
         var rawIndex = [CGPoint?](repeating: nil, count: 2)
         var rawMiddle = [CGPoint?](repeating: nil, count: 2)
-        for (i, h) in mapped.enumerated() {
-            let s = slotOf[i]
-            if s < 0 { continue }
-            if Self.isExtended(tip: h.iTip, pip: h.iPip, mcp: h.iMcp, was: blue[s].active) {
-                rawIndex[s] = h.iTip
-            }
-            if Self.isExtended(tip: h.mTip, pip: h.mPip, mcp: h.mMcp, was: red[s].active) {
-                rawMiddle[s] = h.mTip
-            }
+        for h in mapped {
+            let onT: CGFloat = 0.80
+            let offT: CGFloat = 0.68
+            let iOn = h.iStraight > (blue[h.slot].active ? offT : onT)
+            let mOn = h.mStraight > (red[h.slot].active ? offT : onT)
+            if iOn { rawIndex[h.slot] = h.iTip }
+            if mOn { rawMiddle[h.slot] = h.mTip }
         }
         for s in 0..<2 {
             Self.stepAnchor(&blue[s], raw: rawIndex[s], dt: dt)
             Self.stepAnchor(&red[s], raw: rawMiddle[s], dt: dt)
         }
 
-        // 4. Timers.
+        // 3. Timers.
         cooldown = max(0, cooldown - dt)
-        flash *= exp(-dt * 4.2)
+        flash *= exp(-dt * 4.0)
         if flash < 0.002 { flash = 0 }
-        shake *= exp(-dt * 6.5)
+        shake *= exp(-dt * 5.5)
         if shake < 0.002 { shake = 0 }
+        purpleSpin += dt
 
-        // 5. Merge detection.
-        if !purpleActive && !blastActive && cooldown <= 0 {
-            var bestD = mergeStart
-            var bestB = -1
-            var bestR = -1
-            for b in 0..<2 where blue[b].active && blue[b].strength > 0.55 {
-                for r in 0..<2 where red[r].active && red[r].strength > 0.55 {
-                    let d = hypot(blue[b].target.x - red[r].target.x, blue[b].target.y - red[r].target.y)
-                    if d < bestD {
-                        bestD = d
-                        bestB = b
-                        bestR = r
+        // 4. State machine.
+        switch phase {
+        case .none:
+            purpleCharge = max(0, purpleCharge - dt * 1.6)
+            tryStartMerge(asp: asp)
+
+        case .merging:
+            updateMerging(dt: dt, asp: asp)
+
+        case .charged:
+            updateCharged(dt: dt, asp: asp)
+
+        case .flying:
+            updateFlying(dt: dt, asp: asp)
+
+        case .blast:
+            updateBlast(dt: dt)
+        }
+
+        // 5. Ambient pre-merge electric sparks between close blue/red orbs.
+        if phase == .none {
+            for b in 0..<2 where blue[b].strength > 0.6 {
+                for r in 0..<2 where red[r].strength > 0.6 {
+                    let d = hypot(blue[b].pos.x - red[r].pos.x, blue[b].pos.y - red[r].pos.y)
+                    if d < 0.42 && d > 0.12 && particles.count < 90 {
+                        if Float.random(in: 0...1) < dt * 90 {
+                            let t = CGFloat.random(in: 0.15...0.85)
+                            var pos = CGPoint(
+                                x: blue[b].pos.x + (red[r].pos.x - blue[b].pos.x) * t,
+                                y: blue[b].pos.y + (red[r].pos.y - blue[b].pos.y) * t
+                            )
+                            let jitter: CGFloat = 0.02
+                            pos.x += CGFloat.random(in: -jitter...jitter)
+                            pos.y += CGFloat.random(in: -jitter...jitter)
+                            let col = t < 0.5 ? blueColor : redColor
+                            particles.append(Particle(
+                                pos: pos,
+                                vel: CGVector(dx: CGFloat.random(in: -0.25...0.25), dy: CGFloat.random(in: -0.25...0.05)),
+                                life: 0.18, maxLife: 0.18, radius: 0.010,
+                                color: mix(col, whiteColor, 0.35), drag: 2.0
+                            ))
+                        }
                     }
                 }
             }
-            if bestB >= 0 && bestR >= 0 {
-                purpleActive = true
-                purpleBlueSlot = bestB
-                purpleRedSlot = bestR
-                purpleCharge = 0
-                purpleSpin = 0
-                purplePos = CGPoint(
-                    x: (blue[bestB].target.x + red[bestR].target.x) * 0.5,
-                    y: (blue[bestB].target.y + red[bestR].target.y) * 0.5
-                )
-            }
         }
 
-        // 6. Purple charge.
-        if purpleActive {
-            let b = blue[purpleBlueSlot]
-            let r = red[purpleRedSlot]
-            let d = hypot(b.target.x - r.target.x, b.target.y - r.target.y)
-            let lost = !b.active || !r.active || b.strength < 0.35 || r.strength < 0.35
-            if lost || d > mergeBreak {
-                purpleActive = false
-            } else {
-                let k = CGFloat(1 - exp(-dt * 12))
-                let mx = (b.target.x + r.target.x) * 0.5
-                let my = (b.target.y + r.target.y) * 0.5
-                purplePos.x += (mx - purplePos.x) * k
-                purplePos.y += (my - purplePos.y) * k
-                purpleSpin += dt * (2.2 + purpleCharge * 9.0)
-                purpleCharge = min(1, purpleCharge + dt / chargeDuration)
-                if purpleCharge >= 1 {
-                    purpleActive = false
-                    purpleCharge = 0
-                    startBlast(screenAspect: asp)
-                }
-            }
-        } else if !blastActive {
-            purpleCharge = max(0, purpleCharge - dt * 1.8)
-        }
+        // 6. Update particles / rings / trail.
+        updateParticles(dt: dt)
+        for i in rings.indices { rings[i].t += dt }
+        rings.removeAll { ($0.t - $0.delay) > 0.95 }
+        for i in trail.indices { trail[i].age += dt }
+        trail.removeAll { $0.age > 0.38 }
 
-        // 7. Blast update.
-        if blastActive {
-            blastTime += dt
-            let t = blastTime
-            if t < flyTime {
-                let p = t / flyTime
-                let e = p * p
-                let pos = CGPoint(
-                    x: blastStart.x + (blastTarget.x - blastStart.x) * CGFloat(e),
-                    y: blastStart.y + (blastTarget.y - blastStart.y) * CGFloat(e)
-                )
-                blastTrail.append(pos)
-                if blastTrail.count > 9 { blastTrail.removeFirst() }
-            }
-            if t >= hitTime && !blastHit {
-                blastHit = true
-                flash = 1.0
-                shake = 1.0
-                rings.append(Ring(pos: blastTarget, t: 0, delay: 0, maxR: 0.85, thick: 0.045, color: purpleColor, strength: 1.5))
-                rings.append(Ring(pos: blastTarget, t: 0, delay: 0.05, maxR: 0.55, thick: 0.05, color: whiteColor, strength: 1.3))
-                rings.append(Ring(pos: blastTarget, t: 0, delay: 0.12, maxR: 1.25, thick: 0.035, color: SIMD3<Float>(0.35, 0.20, 1.0), strength: 0.9))
-                rings.append(Ring(pos: blastTarget, t: 0, delay: 0.20, maxR: 1.0, thick: 0.02, color: SIMD3<Float>(0.25, 0.45, 1.0), strength: 0.55))
-            }
-            if t >= blastEndTime {
-                blastActive = false
-                blastTrail = []
-            }
-        }
-        for i in rings.indices {
-            rings[i].t += dt
-        }
-        rings.removeAll { ($0.t - $0.delay) > 0.78 }
-
-        // 8. Build render list.
+        // 7. Build render list.
         var orbs: [OrbGPU] = []
-        orbs.reserveCapacity(24)
+        orbs.reserveCapacity(Self.maxOrbs)
 
-        func push(_ c: CGPoint, _ radius: Float, _ col: SIMD3<Float>, _ intensity: Float, _ kind: Float, _ phase: Float, _ a: Float = 0) {
-            if orbs.count >= Self.maxOrbs || intensity <= 0.001 || radius <= 0.0005 { return }
+        func push(_ c: CGPoint, _ radius: Float, _ col: SIMD3<Float>, _ intensity: Float, _ kind: Float, _ phase: Float, _ a: Float = 0, _ b: Float = 0) {
+            if orbs.count >= Self.maxOrbs || intensity <= 0.001 || radius <= 0.0004 { return }
             orbs.append(OrbGPU(
                 posRadius: SIMD4<Float>(Float(c.x / asp), Float(c.y), radius, 0),
                 colorIntensity: SIMD4<Float>(col.x, col.y, col.z, intensity),
-                params: SIMD4<Float>(kind, phase, a, 0)
+                params: SIMD4<Float>(kind, phase, a, b)
             ))
         }
 
+        // Blue / red fingertip orbs.
         for s in 0..<2 {
-            if blue[s].strength > 0.01 {
-                var pos = blue[s].pos
-                var rad: Float = 0.028 * (0.55 + 0.45 * blue[s].strength)
-                var inten = blue[s].strength * 1.1
-                if purpleActive && purpleBlueSlot == s {
-                    let orbit: CGFloat = CGFloat(0.092 * (1 - purpleCharge * 0.82) + 0.018)
-                    let ang = Double(purpleSpin + Float.pi)
-                    pos = CGPoint(
-                        x: purplePos.x + orbit * CGFloat(cos(ang)),
-                        y: purplePos.y + orbit * CGFloat(sin(ang)) * 0.72
-                    )
-                    rad *= (1 - purpleCharge * 0.4)
-                    inten *= (1 - purpleCharge * 0.25)
-                }
-                let pulse: Float = 1 + 0.07 * sin(time * 8.0 + Float(s) * 1.3)
-                push(pos, rad * pulse, blueColor, inten, 0, Float(s) * 2.1)
+            let bHidden = (phase == .merging || phase == .charged) && purpleBlueSlot == s
+            let rHidden = (phase == .merging || phase == .charged) && purpleRedSlot == s
+
+            if blue[s].strength > 0.01 && !bHidden {
+                let rad: Float = 0.030 * (0.55 + 0.45 * blue[s].strength)
+                let inten = blue[s].strength * 1.15
+                let pulse: Float = 1 + 0.06 * sin(time * 8.0 + Float(s) * 1.3)
+                push(blue[s].pos, rad * pulse, blueColor, inten, 0, Float(s) * 2.1)
+                // Faint blue echo behind the orb for depth.
+                push(blue[s].pos, rad * 1.45, blueColor, inten * 0.30, 4, Float(s) * 2.1 + 0.5)
             }
-            if red[s].strength > 0.01 {
-                var pos = red[s].pos
-                var rad: Float = 0.028 * (0.55 + 0.45 * red[s].strength)
-                var inten = red[s].strength * 1.1
-                if purpleActive && purpleRedSlot == s {
-                    let orbit: CGFloat = CGFloat(0.092 * (1 - purpleCharge * 0.82) + 0.018)
-                    let ang = Double(purpleSpin + 0.35)
-                    pos = CGPoint(
-                        x: purplePos.x + orbit * CGFloat(cos(ang)),
-                        y: purplePos.y + orbit * CGFloat(sin(ang)) * 0.72
-                    )
-                    rad *= (1 - purpleCharge * 0.4)
-                    inten *= (1 - purpleCharge * 0.25)
-                }
-                let pulse: Float = 1 + 0.07 * sin(time * 8.0 + 2.4 + Float(s) * 1.3)
-                push(pos, rad * pulse, redColor, inten, 0, 1.4 + Float(s) * 2.1)
+            if red[s].strength > 0.01 && !rHidden {
+                let rad: Float = 0.030 * (0.55 + 0.45 * red[s].strength)
+                let inten = red[s].strength * 1.15
+                let pulse: Float = 1 + 0.06 * sin(time * 8.0 + 2.4 + Float(s) * 1.3)
+                push(red[s].pos, rad * pulse, redColor, inten, 0, 1.4 + Float(s) * 2.1)
+                push(red[s].pos, rad * 1.45, redColor, inten * 0.30, 4, 1.4 + Float(s) * 2.1 + 0.5)
             }
         }
 
-        if purpleActive {
-            let rad: Float = 0.03 + 0.07 * purpleCharge
-            let pulse: Float = 1 + 0.05 * sin(time * (14 + purpleCharge * 26))
-            push(purplePos, rad * pulse, purpleColor, 0.4 + 1.2 * purpleCharge, 1, purpleCharge * 9.0, purpleCharge)
+        // Merge choreography: blue and red spiral into each other and fuse.
+        if phase == .merging {
+            let t = min(1, phaseTime / mergeDuration)
+            let e = t * t * (3 - 2 * t)
+            let shrink = 1 - e
+            let colB = mix(blueColor, purpleColor, e * 0.8)
+            let colR = mix(redColor, purpleColor, e * 0.8)
+            let rad = Float(0.030 + 0.030 * e)
+            push(mergeVisualBlue, rad, colB, 1.25, 0, 2.1)
+            push(mergeVisualRed, rad, colR, 1.25, 0, 3.5)
+            let coreInten = sin(e * Float.pi * 0.5) * 1.5
+            push(purplePos, Float(0.020 + 0.045 * e), purpleColor, coreInten, 1, e, e)
+            _ = shrink
         }
 
-        if blastActive {
-            let t = blastTime
-            if t < flyTime {
-                let p = t / flyTime
-                let e = p * p
-                let pos = CGPoint(
-                    x: blastStart.x + (blastTarget.x - blastStart.x) * CGFloat(e),
-                    y: blastStart.y + (blastTarget.y - blastStart.y) * CGFloat(e)
-                )
-                for (i, tp) in blastTrail.enumerated() {
-                    let k = Float(i + 1) / Float(blastTrail.count + 1)
-                    push(tp, 0.052 * (0.3 + 0.7 * k), purpleColor, 0.55 * k, 2, Float(i) * 0.7)
-                }
-                push(pos, 0.06 + 0.085 * p, purpleColor, 1.35, 2, p * 4)
-            } else if t < 1.05 {
-                let p = (t - flyTime) / (1.05 - flyTime)
-                let rad: Float = 0.13 + 0.27 * p
-                let inten: Float = 1.7 * (1 - p) * (1 - p) + 0.15
-                push(blastTarget, rad, purpleColor, inten, 2, p * 5)
+        // Charged purple sphere anchored between the touching fingers.
+        if phase == .charged {
+            let unstable = max(0, purpleCharge - 0.72) / 0.28
+            let jitterAmp = 0.0035 + 0.0075 * unstable
+            let jx = CGFloat(sin(time * 43.0) * 0.6 + sin(time * 71.0) * 0.4) * jitterAmp
+            let jy = CGFloat(cos(time * 37.0) * 0.6 + sin(time * 59.0) * 0.4) * jitterAmp
+            let center = CGPoint(x: purplePos.x + jx, y: purplePos.y + jy)
+            let rad: Float = 0.034 + 0.066 * purpleCharge
+            let pulse: Float = 1 + 0.05 * sin(time * (15 + purpleCharge * 30))
+            push(center, rad * pulse, purpleColor, 0.85 + 0.95 * purpleCharge, 1, purpleCharge * 6.0, purpleCharge)
+
+            // Two small energy cores (blue & red) still orbiting inside the fusion.
+            let orbit = CGFloat(0.050 * (1 - purpleCharge * 0.55))
+            let a1 = Double(purpleSpin * (5.0 + purpleCharge * 7.0))
+            let a2 = a1 + Double.pi * 0.9
+            let pB = CGPoint(x: center.x + orbit * CGFloat(cos(a1)), y: center.y + orbit * CGFloat(sin(a1)) * 0.8)
+            let pR = CGPoint(x: center.x + orbit * CGFloat(cos(a2)), y: center.y + orbit * CGFloat(sin(a2)) * 0.8)
+            push(pB, 0.020 * (1 - purpleCharge * 0.35), blueColor, 0.75, 0, 0.4)
+            push(pR, 0.020 * (1 - purpleCharge * 0.35), redColor, 0.75, 0, 1.7)
+
+            // Inward-sucked sparks.
+            if particles.count < 70 && Float.random(in: 0...1) < dt * (26 + purpleCharge * 46) {
+                let ang = CGFloat.random(in: 0...(2 * .pi))
+                let dist = CGFloat.random(in: 0.14...0.30)
+                let p = CGPoint(x: center.x + cos(ang) * dist, y: center.y + sin(ang) * dist)
+                let toCenter = CGVector(dx: center.x - p.x, dy: center.y - p.y)
+                let len = max(hypot(toCenter.dx, toCenter.dy), 0.001)
+                let speed = 0.55 + purpleCharge * 0.7
+                let col = Float.random(in: 0...1) < 0.5 ? mix(blueColor, purpleColor, 0.6) : mix(redColor, magentaColor, 0.6)
+                particles.append(Particle(
+                    pos: p,
+                    vel: CGVector(dx: toCenter.dx / len * speed, dy: toCenter.dy / len * speed),
+                    life: Float(dist / CGFloat(speed)),
+                    maxLife: Float(dist / CGFloat(speed)),
+                    radius: 0.0085, color: col, drag: 0.0
+                ))
             }
         }
 
+        // Flying projectile + its trail.
+        if phase == .flying || phase == .blast {
+            for (i, sample) in trail.enumerated() {
+                let k = Float(i + 1) / Float(max(trail.count, 1))
+                let fade = max(0, 1 - sample.age / 0.38)
+                let size = 0.070 * sample.size * (0.25 + 0.75 * k) * (0.5 + 0.5 * fade)
+                push(sample.pos, size, mix(violetColor, purpleColor, 0.5), 0.80 * k * fade, 2, Float(i) * 0.6, 0.2)
+            }
+        }
+        if phase == .flying {
+            let pulse = 1 + 0.06 * sin(time * 26)
+            push(projectilePos, 0.085 * pulse, purpleColor, 1.7, 2, projectileCharge * 8.0, 0.75)
+            push(projectilePos, 0.055, whiteColor, 0.9, 2, projectileCharge * 8.0 + 1.0, 0.4)
+        }
+        if phase == .blast {
+            let p = min(1, phaseTime / blastDuration)
+            let e: Float = 1 - pow(1 - p, 2.2)
+            let rad: Float = 0.20 + 0.34 * e
+            let inten: Float = 2.2 * (1 - p) * (1 - p) + 0.18 * (1 - p)
+            if inten > 0.02 {
+                push(blastPos, rad, purpleColor, inten, 2, p * 6.0, 0.9 - 0.5 * p)
+                push(blastPos, rad * 0.55, whiteColor, inten * 0.6, 2, p * 9.0 + 2.0, 0.3)
+            }
+        }
+
+        // Trails / sparks / rings (GPU kinds 3 and 4).
         for ring in rings {
             let lt = ring.t - ring.delay
             if lt < 0 { continue }
-            let p = min(1, lt / 0.75)
+            let p = min(1, lt / 0.90)
             let e: Float = 1 - pow(1 - p, 3)
-            let radius: Float = 0.02 + (ring.maxR - 0.02) * e
-            let thick = ring.thick * (1 - p * 0.6)
+            let radius: Float = 0.025 + (ring.maxR - 0.025) * e
+            let thick = ring.thick * (1 - p * 0.55)
             let alpha = ring.strength * (1 - p) * (1 - p)
             push(ring.pos, radius, ring.color, alpha, 3, 0, thick)
         }
+        for pt in particles {
+            let t = max(0, pt.life / max(pt.maxLife, 0.0001))
+            let size = pt.radius * (0.45 + 0.55 * t)
+            push(pt.pos, size, pt.color, 1.4 * t + 0.15, 4, Float(pt.pos.x) * 3.0 + Float(pt.pos.y) * 7.0)
+        }
 
-        // 9. Ambient glow + status hint.
+        // 8. Ambient glow + status hint.
         var glow: Float = 0
-        if purpleActive {
-            glow = max(glow, purpleCharge * 0.42)
+        if phase == .merging {
+            glow = max(glow, 0.25 * (phaseTime / mergeDuration))
         }
-        if blastActive && blastHit {
-            let p = min(1, max(0, (blastTime - flyTime) / 0.7))
-            glow = max(glow, 0.9 * (1 - p))
+        if phase == .charged {
+            glow = max(glow, 0.30 + purpleCharge * 0.35)
+        }
+        if phase == .flying {
+            glow = max(glow, 0.30 + 0.25 * sin(time * 20))
+        }
+        if phase == .blast {
+            let p = min(1, phaseTime / 0.80)
+            glow = max(glow, 1.15 * (1 - p) * (1 - p))
         }
 
-        let status = Self.statusText(
-            purpleActive: purpleActive, charge: purpleCharge, blastActive: blastActive,
-            blue: blue, red: red
-        )
+        let status = Self.statusText(phase: phase, charge: purpleCharge, blue: blue, red: red)
 
         return SimFrame(orbs: orbs, purpleGlow: glow, flash: flash, shake: shake, status: status)
     }
 
-    // MARK: - Helpers
+    // MARK: - Phases
 
-    private func startBlast(screenAspect: CGFloat) {
-        blastActive = true
-        blastTime = 0
-        blastHit = false
-        blastStart = purplePos
-        blastTarget = CGPoint(x: screenAspect * 0.5, y: 0.44)
-        blastTrail = []
-        cooldown = 1.9
+    private func tryStartMerge(asp: CGFloat) {
+        guard phase == .none, cooldown <= 0 else { return }
+        var bestD = mergeDistance
+        var bestB = -1
+        var bestR = -1
+        for b in 0..<2 where blue[b].strength > 0.45 {
+            for r in 0..<2 where red[r].strength > 0.45 {
+                let d = hypot(blue[b].pos.x - red[r].pos.x, blue[b].pos.y - red[r].pos.y)
+                if d < bestD {
+                    bestD = d
+                    bestB = b
+                    bestR = r
+                }
+            }
+        }
+        guard bestB >= 0, bestR >= 0 else { return }
+
+        phase = .merging
+        phaseTime = 0
+        purpleBlueSlot = bestB
+        purpleRedSlot = bestR
+        purpleCharge = 0
+        purpleVel = .zero
+        purplePos = CGPoint(
+            x: (blue[bestB].pos.x + red[bestR].pos.x) * 0.5,
+            y: (blue[bestB].pos.y + red[bestR].pos.y) * 0.5
+        )
+        mergeHalfOffset = CGVector(
+            dx: (blue[bestB].pos.x - red[bestR].pos.x) * 0.5,
+            dy: (blue[bestB].pos.y - red[bestR].pos.y) * 0.5
+        )
+        mergeVisualBlue = blue[bestB].pos
+        mergeVisualRed = red[bestR].pos
+        mergeRadiusB = CGFloat(hypot(mergeHalfOffset.dx, mergeHalfOffset.dy))
+        mergeRadiusR = mergeRadiusB
+    }
+
+    private func updateMerging(dt: Float, asp: CGFloat) {
+        phaseTime += dt
+        let b = blue[purpleBlueSlot]
+        let r = red[purpleRedSlot]
+        let bAlive = handSlots[purpleBlueSlot].seenAgo < 0.35 || b.strength > 0.25
+        let rAlive = handSlots[purpleRedSlot].seenAgo < 0.35 || r.strength > 0.25
+
+        if b.strength > 0.2 && r.strength > 0.2 {
+            let mid = CGPoint(x: (b.pos.x + r.pos.x) * 0.5, y: (b.pos.y + r.pos.y) * 0.5)
+            let k = CGFloat(1 - exp(-dt * 22))
+            purplePos.x += (mid.x - purplePos.x) * k
+            purplePos.y += (mid.y - purplePos.y) * k
+            mergeHalfOffset = CGVector(dx: (b.pos.x - r.pos.x) * 0.5, dy: (b.pos.y - r.pos.y) * 0.5)
+        }
+
+        let t = min(1, phaseTime / mergeDuration)
+        let e = t * t * (3 - 2 * t)
+        let spin = purpleSpin * (7.0 + 15.0 * e)
+        let rad = max(0.012, mergeRadiusB * CGFloat(1 - e) * CGFloat(1 - e) + 0.012)
+
+        mergeVisualBlue = CGPoint(
+            x: purplePos.x + CGFloat(cos(Double(spin))) * rad,
+            y: purplePos.y + CGFloat(sin(Double(spin))) * rad * 0.85
+        )
+        mergeVisualRed = CGPoint(
+            x: purplePos.x + CGFloat(cos(Double(spin) + Double.pi * 0.92)) * rad,
+            y: purplePos.y + CGFloat(sin(Double(spin) + Double.pi * 0.92)) * rad * 0.85
+        )
+
+        if (!bAlive && !rAlive) || bAlive == false && b.strength <= 0.01 && rAlive == false && r.strength <= 0.01 {
+            cancelPurple()
+            return
+        }
+
+        if phaseTime >= mergeDuration {
+            // Fusion! Small internal burst.
+            phase = .charged
+            phaseTime = 0
+            purpleCharge = 0
+            flash = max(flash, 0.22)
+            shake = max(shake, 0.25)
+            rings.append(Ring(pos: purplePos, t: 0, delay: 0, maxR: 0.24, thick: 0.07, color: purpleColor, strength: 1.0))
+            rings.append(Ring(pos: purplePos, t: 0, delay: 0.03, maxR: 0.16, thick: 0.09, color: whiteColor, strength: 0.8))
+            spawnBurst(at: purplePos, count: 18, speedRange: 0.35...0.95, lifeRange: 0.25...0.5,
+                       colors: [purpleColor, blueColor, redColor, whiteColor], radius: 0.009)
+        }
+    }
+
+    private func updateCharged(dt: Float, asp: CGFloat) {
+        phaseTime += dt
+        let b = blue[purpleBlueSlot]
+        let r = red[purpleRedSlot]
+        let bAlive = handSlots[purpleBlueSlot].seenAgo < 0.35 || b.strength > 0.25
+        let rAlive = handSlots[purpleRedSlot].seenAgo < 0.35 || r.strength > 0.25
+
+        // If the hand(s) disappear entirely — the sphere fizzles out.
+        if !bAlive || !rAlive {
+            cancelPurple()
+            return
+        }
+        // Fingers pulled far apart — fusion breaks.
+        if b.strength > 0.25 && r.strength > 0.25 {
+            let d = hypot(b.pos.x - r.pos.x, b.pos.y - r.pos.y)
+            if d > mergeBreakDistance {
+                cancelPurple()
+                return
+            }
+        }
+
+        // Anchor target: midpoint of both fingers if visible, otherwise keep relative offset to the visible one.
+        let target: CGPoint
+        if b.strength > 0.15 && r.strength > 0.15 {
+            target = CGPoint(x: (b.pos.x + r.pos.x) * 0.5, y: (b.pos.y + r.pos.y) * 0.5)
+            mergeHalfOffset = CGVector(dx: (b.pos.x - r.pos.x) * 0.5, dy: (b.pos.y - r.pos.y) * 0.5)
+        } else if b.strength > 0.15 {
+            target = CGPoint(x: b.pos.x - mergeHalfOffset.dx, y: b.pos.y - mergeHalfOffset.dy)
+        } else if r.strength > 0.15 {
+            target = CGPoint(x: r.pos.x + mergeHalfOffset.dx, y: r.pos.y + mergeHalfOffset.dy)
+        } else {
+            target = purplePos
+        }
+
+        let prev = purplePos
+        let k = CGFloat(1 - exp(-dt * 26))
+        purplePos.x += (target.x - prev.x) * k
+        purplePos.y += (target.y - prev.y) * k
+
+        let rawVel = CGVector(dx: (purplePos.x - prev.x) / CGFloat(dt), dy: (purplePos.y - prev.y) / CGFloat(dt))
+        let vk = CGFloat(1 - exp(-dt * 20))
+        purpleVel.dx += (rawVel.dx - purpleVel.dx) * vk
+        purpleVel.dy += (rawVel.dy - purpleVel.dy) * vk
+
+        purpleCharge = min(1, purpleCharge + dt / chargeDuration)
+
+        // Throw detection: a sharp hand flick while the purple sphere is charged.
+        let speed = hypot(purpleVel.dx, purpleVel.dy)
+        let palmSpeed = max(hypot(handSlots[purpleBlueSlot].palmVel.dx, handSlots[purpleBlueSlot].palmVel.dy),
+                            hypot(handSlots[purpleRedSlot].palmVel.dx, handSlots[purpleRedSlot].palmVel.dy))
+        let effectiveSpeed = max(speed, palmSpeed * 0.85)
+        if phaseTime > 0.14 && purpleCharge > 0.05 && effectiveSpeed > throwSpeedThreshold {
+            var dir = speed >= palmSpeed * 0.85
+                ? CGVector(dx: purpleVel.dx, dy: purpleVel.dy)
+                : handSlots[purpleBlueSlot].palmVel
+            if speed >= palmSpeed * 0.85 && speed > 0.001 {
+                dir = CGVector(dx: purpleVel.dx / speed, dy: purpleVel.dy / speed)
+            } else {
+                let ps = hypot(dir.dx, dir.dy)
+                if ps > 0.001 {
+                    dir = CGVector(dx: dir.dx / ps, dy: dir.dy / ps)
+                } else {
+                    dir = CGVector(dx: 0, dy: -1)
+                }
+            }
+            launchProjectile(direction: dir, speed: effectiveSpeed, asp: asp)
+        }
+    }
+
+    private func launchProjectile(direction: CGVector, speed: CGFloat, asp: CGFloat) {
+        phase = .flying
+        phaseTime = 0
+        projectilePos = purplePos
+        let launchSpeed = min(max(Float(speed) * 1.12, 1.85), 3.6)
+        projectileVel = CGVector(dx: direction.dx * CGFloat(launchSpeed), dy: direction.dy * CGFloat(launchSpeed))
+        projectileCharge = purpleCharge
+        projectileDir = direction
+        trail.removeAll()
+        flash = max(flash, 0.18)
+        shake = max(shake, 0.45)
+        rings.append(Ring(pos: purplePos, t: 0, delay: 0, maxR: 0.22, thick: 0.08, color: purpleColor, strength: 0.9))
+        rings.append(Ring(pos: purplePos, t: 0, delay: 0.02, maxR: 0.14, thick: 0.1, color: whiteColor, strength: 0.6))
+        spawnBurst(at: purplePos, count: 14, speedRange: 0.35...1.0, lifeRange: 0.2...0.42,
+                   colors: [purpleColor, magentaColor, whiteColor], radius: 0.0085)
+    }
+
+    private func updateFlying(dt: Float, asp: CGFloat) {
+        phaseTime += dt
+        projectilePos.x += projectileVel.dx * CGFloat(dt)
+        projectilePos.y += projectileVel.dy * CGFloat(dt)
+        let drag = CGFloat(exp(-dt * 0.55))
+        projectileVel.dx *= drag
+        projectileVel.dy *= drag
+
+        trail.append(TrailSample(pos: projectilePos, age: 0, size: max(0.35, projectileCharge)))
+        if trail.count > 14 { trail.removeFirst() }
+
+        // Sparks shed along the path (biased backwards).
+        if particles.count < 70 && Float.random(in: 0...1) < dt * 150 {
+            let back = 0.4 + Float.random(in: 0...1) * 0.6
+            var vx = projectileVel.dx * CGFloat(back) * 0.35 + CGFloat.random(in: -0.35...0.35)
+            var vy = projectileVel.dy * CGFloat(back) * 0.35 + CGFloat.random(in: -0.35...0.35)
+            let p = CGPoint(x: projectilePos.x + CGFloat.random(in: -0.03...0.03), y: projectilePos.y + CGFloat.random(in: -0.03...0.03))
+            vx *= -1; vy *= -1
+            let col: SIMD3<Float> = Float.random(in: 0...1) < 0.4 ? whiteColor : (Float.random(in: 0...1) < 0.5 ? purpleColor : magentaColor)
+            particles.append(Particle(
+                pos: p, vel: CGVector(dx: vx, dy: vy),
+                life: 0.28, maxLife: 0.28, radius: 0.011, color: col, drag: 1.8
+            ))
+        }
+
+        let margin: CGFloat = -0.02
+        let outOfBounds = projectilePos.x < margin || projectilePos.x > asp - margin || projectilePos.y < margin || projectilePos.y > 1 - margin
+        if phaseTime >= flightMaxTime || outOfBounds {
+            detonate(asp: asp)
+        }
+    }
+
+    private func detonate(asp: CGFloat) {
+        // Keep the explosion visible even if the projectile flew off-screen.
+        let cx = min(max(projectilePos.x, 0.08), max(0.09, asp - 0.08))
+        let cy = min(max(projectilePos.y, 0.10), 0.90)
+        blastPos = CGPoint(x: cx, y: cy)
+
+        phase = .blast
+        phaseTime = 0
+        flash = 1.0
+        shake = 1.0
+
+        rings.append(Ring(pos: blastPos, t: 0, delay: 0, maxR: 0.80, thick: 0.050, color: purpleColor, strength: 1.6))
+        rings.append(Ring(pos: blastPos, t: 0, delay: 0.04, maxR: 0.50, thick: 0.065, color: whiteColor, strength: 1.3))
+        rings.append(Ring(pos: blastPos, t: 0, delay: 0.10, maxR: 1.25, thick: 0.032, color: violetColor, strength: 1.0))
+        rings.append(Ring(pos: blastPos, t: 0, delay: 0.18, maxR: 1.05, thick: 0.022, color: blueColor, strength: 0.55))
+        rings.append(Ring(pos: blastPos, t: 0, delay: 0.24, maxR: 0.70, thick: 0.030, color: magentaColor, strength: 0.7))
+
+        spawnBurst(at: blastPos, count: 56, speedRange: 0.45...2.3, lifeRange: 0.35...0.85,
+                   colors: [purpleColor, violetColor, magentaColor, whiteColor, blueColor], radius: 0.013)
+    }
+
+    private func updateBlast(dt: Float) {
+        phaseTime += dt
+        // Lingering embers.
+        if particles.count < 75 && phaseTime < 0.5 && Float.random(in: 0...1) < dt * 90 {
+            let ang = CGFloat.random(in: 0...(2 * .pi))
+            let dist = CGFloat.random(in: 0.05...0.22)
+            let p = CGPoint(x: blastPos.x + cos(ang) * dist, y: blastPos.y + sin(ang) * dist)
+            particles.append(Particle(
+                pos: p,
+                vel: CGVector(dx: cos(ang) * 0.25, dy: sin(ang) * 0.25 - 0.1),
+                life: 0.55, maxLife: 0.55, radius: 0.012,
+                color: Float.random(in: 0...1) < 0.5 ? violetColor : magentaColor, drag: 1.2
+            ))
+        }
+        if phaseTime >= blastDuration {
+            phase = .none
+            phaseTime = 0
+            purpleCharge = 0
+            cooldown = 0.30
+        }
+    }
+
+    private func cancelPurple() {
+        let p = purplePos
+        let had = purpleCharge
+        phase = .none
+        phaseTime = 0
+        purpleCharge = 0
+        purpleVel = .zero
+        cooldown = 0.15
+        if had > 0.15 {
+            spawnBurst(at: p, count: 12, speedRange: 0.2...0.6, lifeRange: 0.2...0.4,
+                       colors: [purpleColor, magentaColor], radius: 0.008)
+            rings.append(Ring(pos: p, t: 0, delay: 0, maxR: 0.18, thick: 0.09, color: purpleColor, strength: 0.5))
+        }
+    }
+
+    // MARK: - Particles & helpers
+
+    private func spawnBurst(at c: CGPoint, count: Int, speedRange: ClosedRange<CGFloat>, lifeRange: ClosedRange<Float>, colors: [SIMD3<Float>], radius: Float) {
+        for _ in 0..<count {
+            if particles.count >= 140 { break }
+            let ang = CGFloat.random(in: 0...(2 * .pi))
+            let speed = CGFloat.random(in: speedRange)
+            let life = Float.random(in: lifeRange)
+            let col = colors[Int.random(in: 0..<colors.count)]
+            particles.append(Particle(
+                pos: CGPoint(x: c.x + cos(ang) * 0.02, y: c.y + sin(ang) * 0.02),
+                vel: CGVector(dx: cos(ang) * speed, dy: sin(ang) * speed),
+                life: life, maxLife: life,
+                radius: radius * Float.random(in: 0.6...1.3),
+                color: col,
+                drag: 1.9
+            ))
+        }
+    }
+
+    private func updateParticles(dt: Float) {
+        var i = 0
+        while i < particles.count {
+            particles[i].pos.x += particles[i].vel.dx * CGFloat(dt)
+            particles[i].pos.y += particles[i].vel.dy * CGFloat(dt)
+            let d = CGFloat(exp(-Double(particles[i].drag) * Double(dt)))
+            particles[i].vel.dx *= d
+            particles[i].vel.dy *= d
+            particles[i].life -= dt
+            if particles[i].life <= 0 {
+                particles.remove(at: i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    private func mix(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
+        a + (b - a) * t
     }
 
     private static func stepAnchor(_ a: inout Anchor, raw: CGPoint?, dt: Float) {
         if let raw = raw {
             a.active = true
+            let prev = a.pos
             a.target = raw
-            let k = CGFloat(1 - exp(-dt * 26))
-            if a.strength < 0.05 {
+            let dist = hypot(raw.x - a.pos.x, raw.y - a.pos.y)
+            let speed = Float(dist) / max(dt, 0.001)
+            // Adaptive low-pass: steady when the hand is still, responsive on fast motion.
+            let cutoff = min(34, 10 + speed * 16)
+            let k = CGFloat(1 - exp(-dt * cutoff))
+            if a.strength < 0.03 {
                 a.pos = raw
             } else {
                 a.pos.x += (raw.x - a.pos.x) * k
                 a.pos.y += (raw.y - a.pos.y) * k
             }
-            a.strength = min(1, a.strength + dt / 0.16)
+            let v = CGVector(dx: (a.pos.x - prev.x) / CGFloat(max(dt, 0.001)), dy: (a.pos.y - prev.y) / CGFloat(max(dt, 0.001)))
+            a.vel.dx = a.vel.dx * 0.55 + v.dx * 0.45
+            a.vel.dy = a.vel.dy * 0.55 + v.dy * 0.45
+            a.strength = min(1, a.strength + dt / 0.09)
         } else {
             a.active = false
-            a.strength = max(0, a.strength - dt / 0.20)
+            a.strength = max(0, a.strength - dt / 0.26)
+            // Coast a little along the last velocity so the orb doesn't jump on a dropped frame.
+            let coast = CGFloat(dt) * 0.45
+            a.pos.x += a.vel.dx * coast
+            a.pos.y += a.vel.dy * coast
+            let damp = CGFloat(exp(-Double(dt) * 10))
+            a.vel.dx *= damp
+            a.vel.dy *= damp
         }
     }
 
-    /// Decides whether a finger is raised using the tip/pip/mcp geometry of the hand pose.
-    private static func isExtended(tip: CGPoint, pip: CGPoint, mcp: CGPoint, was: Bool) -> Bool {
-        let ax = tip.x - mcp.x
-        let ay = tip.y - mcp.y
-        let bx = pip.x - mcp.x
-        let by = pip.y - mcp.y
-        let da = hypot(ax, ay)
-        let db = max(hypot(bx, by), 0.0001)
-        let ratio = da / db
-        let cosA = (ax * bx + ay * by) / (max(da, 0.0001) * db)
-        if cosA < 0.25 { return false }
-        return was ? ratio > 1.42 : ratio > 1.72
-    }
-
-    private static func statusText(purpleActive: Bool, charge: Float, blastActive: Bool, blue: [Anchor], red: [Anchor]) -> String {
-        if blastActive { return "Hollow Purple!" }
-        if purpleActive {
-            return charge < 0.2 ? "Сведи пальцы вместе…" : "Hollow Purple — заряд \(Int(charge * 100))%"
+    private static func statusText(phase: Phase, charge: Float, blue: [Anchor], red: [Anchor]) -> String {
+        switch phase {
+        case .flying, .blast:
+            return "Hollow Purple!"
+        case .merging:
+            return "Соединение…"
+        case .charged:
+            if charge < 0.15 { return "Сфера собрана — резко махни рукой, чтобы бросить" }
+            return "Заряд \(Int(charge * 100))% — резко махни рукой вперёд!"
+        case .none:
+            break
         }
         let hasBlue = blue.contains { $0.active && $0.strength > 0.5 }
         let hasRed = red.contains { $0.active && $0.strength > 0.5 }
-        if hasBlue && hasRed { return "Сведи указательный и средний — Hollow Purple" }
+        if hasBlue && hasRed { return "Сведи указательный и средний пальцы вместе" }
         if hasBlue { return "Синяя сфера. Подними средний палец — красная" }
         if hasRed { return "Красная сфера. Подними указательный — синяя" }
         return "Покажи указательный и средний пальцы"

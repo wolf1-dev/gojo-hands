@@ -4,15 +4,24 @@ import UIKit
 import Combine
 import os
 
+/// One finger chain in image-normalized coordinates (top-left origin).
+struct FingerPose {
+    var tip: CGPoint = .zero
+    var dip: CGPoint = .zero
+    var pip: CGPoint = .zero
+    var mcp: CGPoint = .zero
+    var tipConfidence: Float = 0
+    var valid: Bool = false
+}
+
 /// Hand landmarks in image-normalized coordinates (top-left origin, not mirrored).
 struct HandPose {
-    var indexTip: CGPoint = .zero
-    var indexPip: CGPoint = .zero
-    var indexMcp: CGPoint = .zero
-    var middleTip: CGPoint = .zero
-    var middlePip: CGPoint = .zero
-    var middleMcp: CGPoint = .zero
+    var index = FingerPose()
+    var middle = FingerPose()
+    var wrist: CGPoint = .zero
     var palm: CGPoint = .zero
+    /// Approximate hand size (wrist -> middle MCP distance) in normalized units.
+    var size: CGFloat = 0.18
     var valid: Bool = false
 }
 
@@ -65,7 +74,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     @Published var permissionDenied: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "gojo.session")
-    private let videoQueue = DispatchQueue(label: "gojo.video", qos: .userInitiated)
+    private let videoQueue = DispatchQueue(label: "gojo.video", qos: .userInteractive)
     private let output = AVCaptureVideoDataOutput()
     private var input: AVCaptureDeviceInput?
     private var started = false
@@ -74,6 +83,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private let handRequest: VNDetectHumanHandPoseRequest = {
         let request = VNDetectHumanHandPoseRequest()
         request.maximumHandCount = 2
+        if #available(iOS 17.0, *) {
+            request.prefersBackgroundProcessing = false
+        }
         return request
     }()
 
@@ -116,6 +128,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             if let device = device, let newInput = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
                 self.input = newInput
+                self.configureFrameRate(device)
             }
 
             if self.session.canAddOutput(self.output) {
@@ -129,9 +142,25 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             self.applyRotation()
             self.session.commitConfiguration()
             self.configured = true
+            self.store.setMirrored(pos == .front)
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+        }
+    }
+
+    /// Try to run the camera at 60 fps for smoother hand tracking (when the format supports it).
+    private func configureFrameRate(_ device: AVCaptureDevice) {
+        let supports60 = device.activeFormat.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 55 }
+        guard supports60 else { return }
+        do {
+            try device.lockForConfiguration()
+            let duration = CMTime(value: 1, timescale: 60)
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.unlockForConfiguration()
+        } catch {
+            // keep default frame rate
         }
     }
 
@@ -164,6 +193,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             if self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
                 self.input = newInput
+                self.configureFrameRate(device)
                 self.store.setMirrored(newPos == .front)
                 DispatchQueue.main.async { self.position = newPos }
             } else if let current = self.input {
@@ -190,30 +220,37 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if let results = handRequest.results {
             for observation in results {
                 var pose = HandPose()
-                guard let indexTip = point(observation, .indexTip),
-                      let indexPip = point(observation, .indexPIP),
-                      let indexMcp = point(observation, .indexMCP),
-                      let middleTip = point(observation, .middleTip),
-                      let middlePip = point(observation, .middlePIP),
-                      let middleMcp = point(observation, .middleMCP) else {
+                guard let index = Self.finger(observation, tip: .indexTip, dip: .indexDIP, pip: .indexPIP, mcp: .indexMCP),
+                      let middle = Self.finger(observation, tip: .middleTip, dip: .middleDIP, pip: .middlePIP, mcp: .middleMCP) else {
                     continue
                 }
-                pose.indexTip = indexTip
-                pose.indexPip = indexPip
-                pose.indexMcp = indexMcp
-                pose.middleTip = middleTip
-                pose.middlePip = middlePip
-                pose.middleMcp = middleMcp
-                if let wrist = point(observation, .wrist) {
+                pose.index = index
+                pose.middle = middle
+
+                let wrist = Self.point(observation, .wrist, minConfidence: 0.05)
+                let indexMcpPt = Self.point(observation, .indexMCP, minConfidence: 0.05)
+                let middleMcpPt = Self.point(observation, .middleMCP, minConfidence: 0.05)
+
+                if let wrist = wrist {
+                    pose.wrist = wrist
+                    let mcpMid: CGPoint
+                    if let i = indexMcpPt, let m = middleMcpPt {
+                        mcpMid = CGPoint(x: (i.x + m.x) * 0.5, y: (i.y + m.y) * 0.5)
+                    } else {
+                        mcpMid = CGPoint(x: (index.mcp.x + middle.mcp.x) * 0.5, y: (index.mcp.y + middle.mcp.y) * 0.5)
+                    }
                     pose.palm = CGPoint(
-                        x: (wrist.x + indexMcp.x + middleMcp.x) / 3.0,
-                        y: (wrist.y + indexMcp.y + middleMcp.y) / 3.0
+                        x: wrist.x * 0.45 + index.mcp.x * 0.2 + middle.mcp.x * 0.2 + mcpMid.x * 0.15,
+                        y: wrist.y * 0.45 + index.mcp.y * 0.2 + middle.mcp.y * 0.2 + mcpMid.y * 0.15
                     )
+                    let size = hypot(mcpMid.x - wrist.x, mcpMid.y - wrist.y)
+                    pose.size = max(0.06, min(0.45, size))
                 } else {
                     pose.palm = CGPoint(
-                        x: (indexMcp.x + middleMcp.x) / 2.0,
-                        y: (indexMcp.y + middleMcp.y) / 2.0
+                        x: (index.mcp.x + middle.mcp.x) * 0.5,
+                        y: (index.mcp.y + middle.mcp.y) * 0.5
                     )
+                    pose.size = 0.16
                 }
                 pose.valid = true
                 hands.append(pose)
@@ -227,9 +264,40 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         )
     }
 
+    /// Extracts a full 4-joint finger chain. Very tolerant confidence threshold: when two fingers are
+    /// pressed together Vision's confidence sometimes dips, and dropping a joint is what made the orb
+    /// "fall off" the finger.
+    private static func finger(_ observation: VNHumanHandPoseObservation,
+                               tip: VNHumanHandPoseObservation.JointName,
+                               dip: VNHumanHandPoseObservation.JointName,
+                               pip: VNHumanHandPoseObservation.JointName,
+                               mcp: VNHumanHandPoseObservation.JointName) -> FingerPose? {
+        guard let tipPt = point(observation, tip, minConfidence: 0.02),
+              let pipPt = point(observation, pip, minConfidence: 0.02),
+              let mcpPt = point(observation, mcp, minConfidence: 0.02) else {
+            return nil
+        }
+        var f = FingerPose()
+        f.tip = tipPt
+        f.pip = pipPt
+        f.mcp = mcpPt
+        if let dipPt = point(observation, dip, minConfidence: 0.02) {
+            f.dip = dipPt
+        } else {
+            f.dip = CGPoint(x: (pipPt.x + tipPt.x) * 0.5, y: (pipPt.y + tipPt.y) * 0.5)
+        }
+        if let raw = try? observation.recognizedPoint(tip), raw.confidence > 0 {
+            f.tipConfidence = raw.confidence
+        }
+        f.valid = true
+        return f
+    }
+
     /// Returns the joint location converted to top-left normalized image coordinates.
-    private func point(_ observation: VNHumanHandPoseObservation, _ name: VNHumanHandPoseObservation.JointName) -> CGPoint? {
-        guard let p = try? observation.recognizedPoint(name), p.confidence > 0.2 else { return nil }
+    private static func point(_ observation: VNHumanHandPoseObservation,
+                              _ name: VNHumanHandPoseObservation.JointName,
+                              minConfidence: Float) -> CGPoint? {
+        guard let p = try? observation.recognizedPoint(name), p.confidence > minConfidence else { return nil }
         return CGPoint(x: p.location.x, y: 1.0 - p.location.y)
     }
 }
