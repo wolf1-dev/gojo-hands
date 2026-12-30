@@ -42,6 +42,7 @@ final class EffectsSimulator {
         var size: CGFloat = 0.18
         var openness: Float = 0
         var aim: CGVector = CGVector(dx: 0, dy: -1)
+        var aimForeshorten: CGFloat = 0
     }
 
     private struct Ring {
@@ -124,6 +125,7 @@ final class EffectsSimulator {
     private var projectileVel = CGVector.zero
     private var projectileCharge: Float = 0
     private var projectileDir = CGVector(dx: 0, dy: -1)
+    private var projectileAway: CGFloat = 0
     private var trail: [TrailSample] = []
     private var blastPos = CGPoint.zero
 
@@ -151,11 +153,11 @@ final class EffectsSimulator {
     private let whiteColor = SIMD3<Float>(0.96, 0.92, 1.0)
 
     // Tuning constants (height units / seconds).
-    private let mergeDistance: CGFloat = 0.085
-    private let mergeBreakDistance: CGFloat = 0.16
-    private let mergeDuration: Float = 0.85
+    private let mergeDistance: CGFloat = 0.052
+    private let mergeBreakDistance: CGFloat = 0.105
+    private let mergeDuration: Float = 1.15
     private let chargeDuration: Float = 1.9
-    private let throwSpeedThreshold: CGFloat = 1.10
+    private let throwSpeedThreshold: CGFloat = 0.85
     private let flightMaxTime: Float = 0.52
     private let blastDuration: Float = 1.05
 
@@ -254,11 +256,21 @@ final class EffectsSimulator {
                 handSlots[best].palm = palm
                 handSlots[best].seenAgo = 0
                 handSlots[best].size = h.size
-                let rawAim = CGVector(dx: iTip.x - iPip.x, dy: iTip.y - iPip.y)
+                // Aim from the currently used finger (index/middle/ring), not always index.
+                let af = chosenBlue[best]
+                let aTip = af == 1 ? iTip : (af == 2 ? mTip : tips[3])
+                let aBase: CGPoint = af == 1 ? iPip : (af == 2 ? mPip : palm)
+                let rawAim = CGVector(dx: aTip.x - aBase.x, dy: aTip.y - aBase.y)
                 let aimLen = hypot(rawAim.dx, rawAim.dy)
-                if aimLen > 0.004 {
-                    handSlots[best].aim = CGVector(dx: rawAim.dx / aimLen, dy: rawAim.dy / aimLen)
+                if aimLen > 0.006 {
+                    let kA: CGFloat = 0.55
+                    let nd = CGVector(dx: rawAim.dx / aimLen, dy: rawAim.dy / aimLen)
+                    handSlots[best].aim = CGVector(dx: handSlots[best].aim.dx + (nd.dx - handSlots[best].aim.dx) * kA,
+                                                   dy: handSlots[best].aim.dy + (nd.dy - handSlots[best].aim.dy) * kA)
                 }
+                // Foreshortening: a finger pointing into the screen looks short relative to the palm.
+                let rel = aimLen / max(0.02, h.size)
+                handSlots[best].aimForeshorten = max(0, min(1, (0.95 - rel) / 0.55))
                 let ok = CGFloat(1 - exp(-dt * 12))
                 handSlots[best].openness += Float(h.openness - CGFloat(handSlots[best].openness)) * Float(ok)
 
@@ -600,8 +612,9 @@ final class EffectsSimulator {
         }
         if phase == .flying {
             let pulse = 1 + 0.06 * sin(time * 26)
-            push(projectilePos, 0.085 * pulse, purpleColor, 1.7, 2, projectileCharge * 8.0, 0.75)
-            push(projectilePos, 0.055, whiteColor, 0.9, 2, projectileCharge * 8.0 + 1.0, 0.4)
+            let shrink = max(0.30, 1 - projectileAway * min(1, phaseTime / flightMaxTime) * 0.72)
+            push(projectilePos, 0.085 * pulse * shrink, purpleColor, 1.7, 2, projectileCharge * 8.0, 0.75)
+            push(projectilePos, 0.055 * shrink, whiteColor, 0.9, 2, projectileCharge * 8.0 + 1.0, 0.4)
         }
         if phase == .blast {
             let p = min(1, phaseTime / blastDuration)
@@ -727,6 +740,12 @@ final class EffectsSimulator {
             return
         }
 
+        // Fingers must actually touch: abort if they drift apart during the convergence.
+        if phaseTime < mergeDuration * 0.7, b.strength > 0.3, r.strength > 0.3 {
+            let dNow = hypot(b.pos.x - r.pos.x, b.pos.y - r.pos.y)
+            if dNow > mergeBreakDistance { cancelPurple(); return }
+        }
+
         if phaseTime >= mergeDuration {
             // Fusion! Small internal burst.
             phase = .charged
@@ -793,17 +812,33 @@ final class EffectsSimulator {
         let palmSpeed = max(hypot(handSlots[purpleBlueSlot].palmVel.dx, handSlots[purpleBlueSlot].palmVel.dy),
                             hypot(handSlots[purpleRedSlot].palmVel.dx, handSlots[purpleRedSlot].palmVel.dy))
         let effectiveSpeed = max(speed, palmSpeed * 0.85)
-        if phaseTime > 0.14 && purpleCharge > 0.05 && effectiveSpeed > throwSpeedThreshold {
-            // Aim along the straightened finger (PIP -> TIP), not along the hand swipe.
+        // Flick: sharp hand flick OR sudden straightening of the charged fingers.
+        let extSpeed = max(abs(blue[purpleBlueSlot].vel.dx) + abs(blue[purpleBlueSlot].vel.dy),
+                           abs(red[purpleRedSlot].vel.dx) + abs(red[purpleRedSlot].vel.dy))
+        if phaseTime > 0.14 && purpleCharge > 0.05 && (effectiveSpeed > throwSpeedThreshold || extSpeed > 2.2) {
+            // Direction comes from the straightened finger itself.
             let aimHand = blue[purpleBlueSlot].strength >= red[purpleRedSlot].strength ? purpleBlueSlot : purpleRedSlot
-            var dir = handSlots[aimHand].aim
+            let hs = handSlots[aimHand]
+            var dir = hs.aim
             let dl = hypot(dir.dx, dir.dy)
             if dl < 0.01 { dir = CGVector(dx: 0, dy: -1) } else { dir = CGVector(dx: dir.dx / dl, dy: dir.dy / dl) }
-            launchProjectile(direction: dir, speed: max(effectiveSpeed, 1.6), asp: asp)
+            // Finger pointing into the screen (toward the wall) => fly toward the vanishing point and shrink.
+            let away = hs.aimForeshorten
+            if away > 0.35 {
+                let vp = CGPoint(x: asp * 0.5, y: 0.5)
+                let tx = vp.x - purplePos.x, ty = vp.y - purplePos.y
+                let tl = max(0.001, hypot(tx, ty))
+                let blend = away * 0.85
+                dir = CGVector(dx: dir.dx * (1 - blend) + tx / tl * blend,
+                               dy: dir.dy * (1 - blend) + ty / tl * blend)
+                let nl = max(0.01, hypot(dir.dx, dir.dy))
+                dir = CGVector(dx: dir.dx / nl, dy: dir.dy / nl)
+            }
+            launchProjectile(direction: dir, speed: max(effectiveSpeed, 1.7), asp: asp, away: away)
         }
     }
 
-    private func launchProjectile(direction: CGVector, speed: CGFloat, asp: CGFloat) {
+    private func launchProjectile(direction: CGVector, speed: CGFloat, asp: CGFloat, away: CGFloat = 0) {
         phase = .flying
         phaseTime = 0
         hapticOut = 2
@@ -812,6 +847,7 @@ final class EffectsSimulator {
         projectileVel = CGVector(dx: direction.dx * CGFloat(launchSpeed), dy: direction.dy * CGFloat(launchSpeed))
         projectileCharge = purpleCharge
         projectileDir = direction
+        projectileAway = away
         trail.removeAll()
         flash = max(flash, 0.18)
         shake = max(shake, 0.45)
