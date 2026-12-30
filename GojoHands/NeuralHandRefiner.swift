@@ -12,7 +12,9 @@ import Accelerate
 /// чтобы координаты совпадали с текущей системой рендера.
 final class NeuralHandRefiner {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let lock = NSLock()
     private var model: MLModel?
+    private var loadStarted = false
     private let inputW = 192, inputH = 144
 
     // Канонические смещения MANO (метры), порядок суставов 1...15:
@@ -27,21 +29,57 @@ final class NeuralHandRefiner {
     ]
 
     init() {
-        for name in ["hamer_params", "hamer_params_fp16"] {
-            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc"),
-               let m = try? MLModel(contentsOf: url, configuration: {
-                   let c = MLModelConfiguration(); c.computeUnits = .all; return c
-               }()) {
-                self.model = m
-                break
-            }
+        // Load the ~500 MB CoreML model off the main thread so app launch never
+        // blocks (a synchronous load showed a black screen / watchdog kill).
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.loadModelIfNeeded()
         }
     }
 
-    var isAvailable: Bool { model != nil }
+    private func modelURL() -> URL? {
+        for name in ["hamer_params", "hamer_params_fp16"] {
+            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") { return url }
+            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Models") { return url }
+            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodel") { return url }
+        }
+        // Fallback: search the bundle for any compiled hand model.
+        if let root = Bundle.main.resourceURL,
+           let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+            for case let url as URL in en where url.pathExtension == "mlmodelc" || url.pathExtension == "mlmodel" {
+                if url.lastPathComponent.contains("hamer") { return url }
+            }
+        }
+        return nil
+    }
+
+    private func loadModelIfNeeded() {
+        lock.lock()
+        if loadStarted { lock.unlock(); return }
+        loadStarted = true
+        lock.unlock()
+
+        guard let url = modelURL() else { return }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        let loaded = try? MLModel(contentsOf: url, configuration: config)
+        lock.lock()
+        model = loaded
+        lock.unlock()
+    }
+
+    private func currentModel() -> MLModel? {
+        lock.lock()
+        let m = model
+        let started = loadStarted
+        lock.unlock()
+        if m == nil && !started { loadModelIfNeeded() }
+        return m
+    }
+
+    var isAvailable: Bool { currentModel() != nil }
 
     func refine(pixelBuffer: CVPixelBuffer, pose: HandPose) -> HandPose? {
-        guard let model, pose.valid else { return nil }
+        guard let model = currentModel(), pose.valid else { return nil }
         guard let input = makeCrop(pixelBuffer: pixelBuffer, pose: pose) else { return nil }
         guard let out = try? model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: input)])),
               let camArr = out.featureValue(for: "cam")?.multiArrayValue,
