@@ -613,7 +613,7 @@ final class EffectsSimulator {
         if phase == .flying {
             let pulse: Float = 1 + 0.06 * sin(time * 26)
             let tFlight: Float = min(1, phaseTime / flightMaxTime)
-            let shrink: Float = max(0.30, 1 - projectileAway * tFlight * 0.72)
+            let shrink: Float = max(0.30, 1 - Float(projectileAway) * tFlight * 0.72)
             push(projectilePos, 0.085 * pulse * shrink, purpleColor, 1.7, 2, projectileCharge * 8.0, 0.75)
             push(projectilePos, 0.055 * shrink, whiteColor, 0.9, 2, projectileCharge * 8.0 + 1.0, 0.4)
         }
