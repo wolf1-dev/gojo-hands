@@ -175,6 +175,46 @@ float3 spark(float2 delta, float r, float3 col, float time, float phase) {
     return (col * glow * 1.15 + mix(col, float3(1.0), 0.65) * core * 1.7) * tw;
 }
 
+float3 domainOverlay(float2 uv, float aspect, float time) {
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float r = length(p);
+    // Slow vortex swirl, faster near the centre.
+    float sw = time * 0.55 + 2.4 * exp(-r * 1.4);
+    float cs = cos(sw), sn = sin(sw);
+    float2 q = float2(cs * p.x - sn * p.y, sn * p.x + cs * p.y);
+    float2 rd = r > 0.0001 ? p / r : float2(0.0);
+
+    float stars = 0.0;
+    for (int l = 0; l < 4; l++) {
+        float sc = 6.0 + float(l) * 5.0;
+        float2 g = q * sc + float2(time * (0.06 + 0.05 * float(l)), 0.0);
+        float2 cell = floor(g);
+        float2 f = fract(g) - 0.5;
+        float h = hash21(cell + float(l) * 19.7);
+        float2 off = (float2(hash21(cell + 1.31), hash21(cell + 7.73)) - 0.5) * 0.7;
+        float2 d2 = f - off;
+        float along = dot(d2, rd);
+        float across = dot(d2, float2(-rd.y, rd.x));
+        // Stars stretch into radial streaks (information rushing past).
+        float streak = exp(-across * across * 900.0) * exp(-along * along * 26.0);
+        float dotS = exp(-dot(d2, d2) * 520.0);
+        float tw = 0.55 + 45.0 * 0.01 * sin(time * (3.0 + h * 6.0) + h * 50.0);
+        float bright = (dotS * 1.7 + streak * 0.95) * tw * step(0.55, h);
+        stars += bright * (1.0 - float(l) * 0.18);
+    }
+
+    float rip = 0.5 + 0.5 * sin(r * 46.0 - time * 5.0);
+    rip = pow(rip, 8.0) * smoothstep(0.85, 0.25, r);
+    float eye = exp(-r * r * 14.0);
+    float halo = exp(-r * 2.5) * 0.35;
+
+    float3 c = float3(0.82, 0.80, 0.96) * stars * 2.6;
+    c += float3(0.70, 0.55, 1.0) * rip * 0.45;
+    c += float3(0.95, 0.93, 1.0) * eye * 2.2;
+    c += float3(0.45, 0.30, 0.85) * halo;
+    return c;
+}
+
 fragment float4 compositeFragment(VOut in [[stage_in]],
     constant Uniforms &u [[buffer(0)]],
     constant OrbGPU *orbs [[buffer(1)]],
@@ -191,7 +231,7 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
 
     // 1. Screen-space lensing / refraction from the energy effects.
     float2 warp = float2(0.0);
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < 96; i++) {
         if (i >= count) { break; }
         OrbGPU o = orbs[i];
         float kind = o.params.x;
@@ -249,7 +289,7 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
 
     // 2. Additive energy effects.
     float3 fx = float3(0.0);
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < 96; i++) {
         if (i >= count) { break; }
         OrbGPU o = orbs[i];
         float2 delta = (uv - o.posRadius.xy) * aspectVec;
@@ -289,6 +329,18 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     col *= edge;
     float grain = hash21(uv * u.resTime.xy + fract(time) * 91.7) - 0.5;
     col += grain * 0.016;
+
+    // 5. Unlimited Void domain overlay: monochrome high-contrast world + rushing starfield.
+    float dom = u.flash.w;
+    if (dom > 0.001) {
+        float lum = dot(col, float3(0.299, 0.587, 0.114));
+        float ink = mix(smoothstep(0.04, 0.86, lum), lum, 0.30);
+        float3 base = float3(ink) * float3(0.86, 0.85, 0.97) * 0.58;
+        float3 dCol = base + domainOverlay(uv, screenAspect, time);
+        float dr = length((uv - 0.5) * float2(screenAspect, 1.0));
+        dCol *= 1.0 - smoothstep(0.34, 0.96, dr) * 0.68;
+        col = mix(col, dCol, dom);
+    }
 
     return float4(clamp(col, 0.0, 1.0), 1.0);
 }

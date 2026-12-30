@@ -15,13 +15,16 @@ struct SimFrame {
     var flash: Float
     var shake: Float
     var status: String
+    var domain: Float = 0
+    /// 0 none, 1 merge, 2 launch, 3 detonation, 4 domain expansion
+    var haptic: Int = 0
 }
 
 /// All gameplay logic: fingertip anchors, blue+red merge into Hollow Purple, charging,
 /// throwing the purple sphere, projectile flight, detonation, shockwaves and particle sparks.
 /// All positions are in "height units": x in [0, aspect], y in [0, 1], screen top-left origin.
 final class EffectsSimulator {
-    static let maxOrbs = 80
+    static let maxOrbs = 96
 
     private struct Anchor {
         var pos: CGPoint = .zero
@@ -37,6 +40,7 @@ final class EffectsSimulator {
         var seenAgo: Float = 10
         var palmVel: CGVector = .zero
         var size: CGFloat = 0.18
+        var openness: Float = 0
     }
 
     private struct Ring {
@@ -77,6 +81,7 @@ final class EffectsSimulator {
         var mMcp: CGPoint
         var iStraight: CGFloat
         var mStraight: CGFloat
+        var openness: CGFloat
     }
 
     private enum Phase {
@@ -118,6 +123,15 @@ final class EffectsSimulator {
     private var shake: Float = 0
     private var cooldown: Float = 0
     private var lastTime: Float = 0
+    private var hapticOut: Int = 0
+
+    // Unlimited Void (domain expansion) state.
+    private var domainActive = false
+    private var domainTime: Float = 0
+    private var domainHold: Float = 0
+    private var domainCooldown: Float = 0
+    private var domainAmount: Float = 0
+    private let domainDuration: Float = 5.2
 
     private let blueColor = SIMD3<Float>(0.10, 0.44, 1.0)
     private let redColor = SIMD3<Float>(1.0, 0.10, 0.15)
@@ -213,13 +227,16 @@ final class EffectsSimulator {
                 handSlots[best].palm = palm
                 handSlots[best].seenAgo = 0
                 handSlots[best].size = h.size
+                let ok = CGFloat(1 - exp(-dt * 12))
+                handSlots[best].openness += Float(h.openness - CGFloat(handSlots[best].openness)) * Float(ok)
 
                 result.append(MappedHand(
                     slot: best, palm: palm, size: h.size,
                     iTip: iTip, iPip: iPip, iMcp: iMcp,
                     mTip: mTip, mPip: mPip, mMcp: mMcp,
                     iStraight: straight(iTip, iPip, iMcp),
-                    mStraight: straight(mTip, mPip, mMcp)
+                    mStraight: straight(mTip, mPip, mMcp),
+                    openness: h.openness
                 ))
                 if result.count == 2 { break }
             }
@@ -250,7 +267,9 @@ final class EffectsSimulator {
         }
 
         // 3. Timers.
+        hapticOut = 0
         cooldown = max(0, cooldown - dt)
+        domainCooldown = max(0, domainCooldown - dt)
         flash *= exp(-dt * 4.0)
         if flash < 0.002 { flash = 0 }
         shake *= exp(-dt * 5.5)
@@ -274,6 +293,47 @@ final class EffectsSimulator {
 
         case .blast:
             updateBlast(dt: dt)
+        }
+
+        // 4b. Unlimited Void easter egg: both palms open and still facing the camera.
+        if domainActive {
+            domainTime += dt
+            domainAmount += (1 - domainAmount) * Float(1 - exp(-dt * 6))
+            if domainTime >= domainDuration {
+                domainActive = false
+                domainCooldown = 0.8
+            }
+        } else {
+            domainAmount *= Float(exp(-dt * 4.5))
+            if domainAmount < 0.003 { domainAmount = 0 }
+            let bothOpen = mapped.count == 2
+                && handSlots[0].seenAgo < 0.15 && handSlots[1].seenAgo < 0.15
+                && handSlots[0].openness > 0.7 && handSlots[1].openness > 0.7
+            if phase == .none && domainCooldown <= 0 && bothOpen {
+                let d = hypot(handSlots[0].lastPalm.x - handSlots[1].lastPalm.x,
+                              handSlots[0].lastPalm.y - handSlots[1].lastPalm.y)
+                let v0 = hypot(handSlots[0].palmVel.dx, handSlots[0].palmVel.dy)
+                let v1 = hypot(handSlots[1].palmVel.dx, handSlots[1].palmVel.dy)
+                if d > 0.12 && d < 0.85 && v0 < 0.55 && v1 < 0.55 {
+                    domainHold += dt
+                    if domainHold > 0.7 {
+                        domainActive = true
+                        domainTime = 0
+                        domainHold = 0
+                        hapticOut = 4
+                        flash = max(flash, 0.75)
+                        shake = max(shake, 0.65)
+                        let c = CGPoint(x: asp * 0.5, y: 0.5)
+                        rings.append(Ring(pos: c, t: 0, delay: 0, maxR: 1.35, thick: 0.030, color: whiteColor, strength: 1.6))
+                        rings.append(Ring(pos: c, t: 0, delay: 0.08, maxR: 1.0, thick: 0.040, color: purpleColor, strength: 1.3))
+                        rings.append(Ring(pos: c, t: 0, delay: 0.18, maxR: 0.7, thick: 0.050, color: violetColor, strength: 1.0))
+                    }
+                } else {
+                    domainHold = max(0, domainHold - dt * 2)
+                }
+            } else {
+                domainHold = max(0, domainHold - dt * 3)
+            }
         }
 
         // 5. Ambient pre-merge electric sparks between close blue/red orbs.
@@ -301,6 +361,33 @@ final class EffectsSimulator {
                         }
                     }
                 }
+            }
+        }
+
+        // 5b. Cursed-energy aura: rising embers around every active fingertip orb.
+        if phase == .none || phase == .flying || phase == .blast {
+            for s in 0..<2 {
+                func emitAura(_ a: Anchor, _ col: SIMD3<Float>) {
+                    guard a.strength > 0.5, particles.count < 120 else { return }
+                    if Float.random(in: 0...1) < dt * 34 {
+                        let ang = CGFloat.random(in: 0...(2 * .pi))
+                        let dist = CGFloat.random(in: 0.030...0.060)
+                        let p = CGPoint(x: a.pos.x + cos(ang) * dist, y: a.pos.y + sin(ang) * dist)
+                        let tangential = CGVector(dx: -sin(ang), dy: cos(ang))
+                        let sp = CGFloat.random(in: 0.10...0.28)
+                        particles.append(Particle(
+                            pos: p,
+                            vel: CGVector(dx: tangential.dx * sp + CGFloat.random(in: -0.06...0.06),
+                                          dy: tangential.dy * sp - CGFloat.random(in: 0.08...0.30)),
+                            life: 0.50, maxLife: 0.50,
+                            radius: Float.random(in: 0.005...0.008),
+                            color: Float.random(in: 0...1) < 0.35 ? mix(col, whiteColor, 0.6) : col,
+                            drag: 1.4
+                        ))
+                    }
+                }
+                emitAura(blue[s], blueColor)
+                emitAura(red[s], redColor)
             }
         }
 
@@ -343,6 +430,55 @@ final class EffectsSimulator {
                 let pulse: Float = 1 + 0.06 * sin(time * 8.0 + 2.4 + Float(s) * 1.3)
                 push(red[s].pos, rad * pulse, redColor, inten, 0, 1.4 + Float(s) * 2.1)
                 push(red[s].pos, rad * 1.45, redColor, inten * 0.30, 4, 1.4 + Float(s) * 2.1 + 0.5)
+            }
+            // Orbiting energy wisps around each live fingertip orb.
+            if phase == .none {
+                for s in 0..<2 {
+                    if blue[s].strength > 0.5 {
+                        for k in 0..<2 {
+                            let ang = Double(time) * (2.6 + Double(k) * 0.9) + Double(s) * 2.3 + Double(k) * 2.9
+                            let rr = CGFloat(0.045 + 0.012 * CGFloat(k)) * (0.8 + 0.2 * CGFloat(blue[s].strength))
+                            let p = CGPoint(x: blue[s].pos.x + CGFloat(cos(ang)) * rr,
+                                            y: blue[s].pos.y + CGFloat(sin(ang)) * rr * 0.75)
+                            push(p, 0.011, mix(blueColor, whiteColor, 0.35), 0.85 * blue[s].strength, 4, Float(ang))
+                        }
+                    }
+                    if red[s].strength > 0.5 {
+                        for k in 0..<2 {
+                            let ang = -Double(time) * (2.9 + Double(k) * 0.8) + Double(s) * 1.7 + Double(k) * 3.4
+                            let rr = CGFloat(0.045 + 0.012 * CGFloat(k)) * (0.8 + 0.2 * CGFloat(red[s].strength))
+                            let p = CGPoint(x: red[s].pos.x + CGFloat(cos(ang)) * rr,
+                                            y: red[s].pos.y + CGFloat(sin(ang)) * rr * 0.75)
+                            push(p, 0.011, mix(redColor, whiteColor, 0.35), 0.85 * red[s].strength, 4, Float(ang))
+                        }
+                    }
+                }
+                // Arc lightning chain between blue and red when they are close to merging.
+                for b in 0..<2 where blue[b].strength > 0.55 {
+                    for r in 0..<2 where red[r].strength > 0.55 {
+                        let dx = red[r].pos.x - blue[b].pos.x
+                        let dy = red[r].pos.y - blue[b].pos.y
+                        let d = hypot(dx, dy)
+                        if d > 0.11 && d < 0.58 {
+                            let nx = -dy / d
+                            let ny = dx / d
+                            let fin = Float(d / 0.58) // fades as they separate
+                            let segs = 13
+                            let flick = sin(time * 47.0 + Float(b + r) * 2.1) > -0.2 ? Float(1.0) : Float(0.35)
+                            for i in 1..<segs {
+                                let t = CGFloat(i) / CGFloat(segs)
+                                let env = sin(t * .pi)
+                                let wob = sin(Double(t) * 9.0 + Double(time) * 31.0) * 0.55
+                                    + sin(Double(t) * 21.0 - Double(time) * 47.0) * 0.45
+                                let off = CGFloat(wob) * 0.028 * env * CGFloat(fin)
+                                let p = CGPoint(x: blue[b].pos.x + dx * t + nx * off,
+                                                y: blue[b].pos.y + dy * t + ny * off)
+                                let col = mix(blueColor, magentaColor, Float(t))
+                                push(p, 0.011, mix(col, whiteColor, 0.55), 1.15 * flick * (0.55 + 0.45 * Float(env)), 4, time * 30.0 + Float(i))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -458,9 +594,11 @@ final class EffectsSimulator {
             glow = max(glow, 1.15 * (1 - p) * (1 - p))
         }
 
-        let status = Self.statusText(phase: phase, charge: purpleCharge, blue: blue, red: red)
+        let status = Self.statusText(phase: phase, charge: purpleCharge, blue: blue, red: red,
+                                     domainActive: domainActive, domainHold: domainHold)
 
-        return SimFrame(orbs: orbs, purpleGlow: glow, flash: flash, shake: shake, status: status)
+        return SimFrame(orbs: orbs, purpleGlow: glow, flash: flash, shake: shake, status: status,
+                        domain: domainAmount, haptic: hapticOut)
     }
 
     // MARK: - Phases
@@ -541,6 +679,7 @@ final class EffectsSimulator {
             phase = .charged
             phaseTime = 0
             purpleCharge = 0
+            hapticOut = 1
             flash = max(flash, 0.22)
             shake = max(shake, 0.25)
             rings.append(Ring(pos: purplePos, t: 0, delay: 0, maxR: 0.24, thick: 0.07, color: purpleColor, strength: 1.0))
@@ -622,6 +761,7 @@ final class EffectsSimulator {
     private func launchProjectile(direction: CGVector, speed: CGFloat, asp: CGFloat) {
         phase = .flying
         phaseTime = 0
+        hapticOut = 2
         projectilePos = purplePos
         let launchSpeed = min(max(Float(speed) * 1.12, 1.85), 3.6)
         projectileVel = CGVector(dx: direction.dx * CGFloat(launchSpeed), dy: direction.dy * CGFloat(launchSpeed))
@@ -676,6 +816,7 @@ final class EffectsSimulator {
 
         phase = .blast
         phaseTime = 0
+        hapticOut = 3
         flash = 1.0
         shake = 1.0
 
@@ -800,7 +941,9 @@ final class EffectsSimulator {
         }
     }
 
-    private static func statusText(phase: Phase, charge: Float, blue: [Anchor], red: [Anchor]) -> String {
+    private static func statusText(phase: Phase, charge: Float, blue: [Anchor], red: [Anchor],
+                                   domainActive: Bool, domainHold: Float) -> String {
+        if domainActive { return "領域展開 · 無量空処 — Unlimited Void" }
         switch phase {
         case .flying, .blast:
             return "Hollow Purple!"
@@ -817,6 +960,7 @@ final class EffectsSimulator {
         if hasBlue && hasRed { return "Сведи указательный и средний пальцы вместе" }
         if hasBlue { return "Синяя сфера. Подними средний палец — красная" }
         if hasRed { return "Красная сфера. Подними указательный — синяя" }
-        return "Покажи указательный и средний пальцы"
+        if domainHold > 0.1 { return "Домен раскрывается…" }
+        return "Покажи указательный и средний пальцы · две открытые ладони — домен"
     }
 }

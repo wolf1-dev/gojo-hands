@@ -4,12 +4,13 @@ import AVFoundation
 import CoreVideo
 import QuartzCore
 import simd
+import UIKit
 
 /// Must match `Uniforms` in Shaders.metal.
 struct Uniforms {
     var resTime: SIMD4<Float> // x: drawable width, y: drawable height, z: time, w: camera texture aspect
     var misc: SIMD4<Float>    // x: mirrored (0/1), y: camera valid (0/1), z: orb count, w: purple glow
-    var flash: SIMD4<Float>   // x: flash, y: shake, z/w: reserved
+    var flash: SIMD4<Float>   // x: flash, y: shake, z: reserved, w: domain expansion amount
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -25,6 +26,25 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var lastTime: CFTimeInterval = 0
     private var lastStatusTime: CFTimeInterval = 0
     private var lastStatus: String = ""
+    private let impactLight = UIImpactFeedbackGenerator(style: .light)
+    private let impactMedium = UIImpactFeedbackGenerator(style: .medium)
+    private let impactHeavy = UIImpactFeedbackGenerator(style: .heavy)
+    private let impactRigid = UIImpactFeedbackGenerator(style: .rigid)
+    private let notify = UINotificationFeedbackGenerator()
+
+    private func playHaptic(_ kind: Int) {
+        let work = { [weak self] in
+            guard let self = self else { return }
+            switch kind {
+            case 1: self.impactMedium.impactOccurred()
+            case 2: self.impactRigid.impactOccurred()
+            case 3: self.impactHeavy.impactOccurred(intensity: 1.0)
+            case 4: self.notify.notificationOccurred(.success)
+            default: break
+            }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
 
     init(device: MTLDevice, store: FrameStore, statusSink: @escaping (String) -> Void) {
         self.device = device
@@ -113,11 +133,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
+        // Tactile feedback.
+        if frame.haptic != 0 {
+            playHaptic(frame.haptic)
+        }
+
         // Uniforms.
         var uniforms = Uniforms(
             resTime: SIMD4<Float>(drawableW, drawableH, time, camAspect),
             misc: SIMD4<Float>(snap.mirrored ? 1 : 0, camValid, Float(frame.orbs.count), frame.purpleGlow),
-            flash: SIMD4<Float>(frame.flash, frame.shake, 0, 0)
+            flash: SIMD4<Float>(frame.flash, frame.shake, 0, frame.domain)
         )
 
         var orbs = frame.orbs

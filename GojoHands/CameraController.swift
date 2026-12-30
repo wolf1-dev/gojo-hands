@@ -22,6 +22,8 @@ struct HandPose {
     var palm: CGPoint = .zero
     /// Approximate hand size (wrist -> middle MCP distance) in normalized units.
     var size: CGFloat = 0.18
+    /// 0 = fist, 1 = fully open palm (all four fingers straight).
+    var openness: CGFloat = 0
     var valid: Bool = false
 }
 
@@ -253,6 +255,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     pose.size = 0.16
                 }
                 pose.valid = true
+                pose.openness = Self.openness(observation)
                 hands.append(pose)
             }
         }
@@ -291,6 +294,30 @@ final class CameraController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         f.valid = true
         return f
+    }
+
+    /// How open the palm is: average straightness of the four long fingers (0 curled .. 1 straight).
+    private static func openness(_ observation: VNHumanHandPoseObservation) -> CGFloat {
+        let chains: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] = [
+            (.indexTip, .indexPIP, .indexMCP),
+            (.middleTip, .middlePIP, .middleMCP),
+            (.ringTip, .ringPIP, .ringMCP),
+            (.littleTip, .littlePIP, .littleMCP),
+        ]
+        var sum: CGFloat = 0
+        var n: CGFloat = 0
+        for (t, p, m) in chains {
+            guard let tp = point(observation, t, minConfidence: 0.03),
+                  let pp = point(observation, p, minConfidence: 0.03),
+                  let mp = point(observation, m, minConfidence: 0.03) else { continue }
+            let chain = hypot(pp.x - mp.x, pp.y - mp.y) + hypot(tp.x - pp.x, tp.y - pp.y)
+            let ratio = hypot(tp.x - mp.x, tp.y - mp.y) / max(chain, 0.0001)
+            sum += ratio
+            n += 1
+        }
+        guard n > 0 else { return 0 }
+        // Map ~0.72..0.97 -> 0..1.
+        return max(0, min(1, (sum / n - 0.72) / 0.25))
     }
 
     /// Returns the joint location converted to top-left normalized image coordinates.
